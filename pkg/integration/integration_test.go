@@ -3,7 +3,9 @@ package integration
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
+	"hash/crc64"
 	"io"
 	"net"
 	"net/http"
@@ -742,6 +744,474 @@ func TestWithAuthentication(t *testing.T) {
 		_, err := client.ListBuckets(ctx, &s3.ListBucketsInput{})
 		if err == nil {
 			t.Error("Expected error with invalid credentials, got none")
+		}
+	})
+}
+
+// TestChecksumIntegrity tests checksum validation functionality
+func TestChecksumIntegrity(t *testing.T) {
+	ts := setupTestServer(t)
+	defer ts.cleanup()
+
+	bucketName := "checksum-test-bucket"
+	objectKey := "test-object.txt"
+	testData := []byte("Hello, checksum validation!")
+
+	// Create bucket first
+	req, _ := http.NewRequest("PUT", fmt.Sprintf("http://%s/%s", ts.endpoint, bucketName), nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("Failed to create bucket: %v", err)
+	}
+	resp.Body.Close()
+
+	t.Run("Put object without checksum", func(t *testing.T) {
+		req, _ := http.NewRequest("PUT", fmt.Sprintf("http://%s/%s/%s", ts.endpoint, bucketName, objectKey), bytes.NewReader(testData))
+		req.Header.Set("Content-Type", "text/plain")
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Failed to put object: %v", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("Expected status 200, got %d", resp.StatusCode)
+		}
+
+		// Check that ETag is returned
+		etag := resp.Header.Get("ETag")
+		if etag == "" {
+			t.Error("Expected ETag header")
+		}
+
+		// Check that CRC64NVME checksum is returned
+		crc64 := resp.Header.Get("x-amz-checksum-crc64nvme")
+		if crc64 == "" {
+			t.Error("Expected x-amz-checksum-crc64nvme header")
+		}
+	})
+
+	t.Run("Get object returns checksums", func(t *testing.T) {
+		req, _ := http.NewRequest("GET", fmt.Sprintf("http://%s/%s/%s", ts.endpoint, bucketName, objectKey), nil)
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Failed to get object: %v", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("Expected status 200, got %d", resp.StatusCode)
+		}
+
+		// Check that CRC64NVME checksum is returned
+		crc64 := resp.Header.Get("x-amz-checksum-crc64nvme")
+		if crc64 == "" {
+			t.Error("Expected x-amz-checksum-crc64nvme header in GET response")
+		}
+	})
+
+	t.Run("Head object returns checksums", func(t *testing.T) {
+		req, _ := http.NewRequest("HEAD", fmt.Sprintf("http://%s/%s/%s", ts.endpoint, bucketName, objectKey), nil)
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Failed to head object: %v", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("Expected status 200, got %d", resp.StatusCode)
+		}
+
+		// Check that CRC64NVME checksum is returned
+		crc64 := resp.Header.Get("x-amz-checksum-crc64nvme")
+		if crc64 == "" {
+			t.Error("Expected x-amz-checksum-crc64nvme header in HEAD response")
+		}
+	})
+
+	t.Run("Put object with valid CRC64NVME checksum", func(t *testing.T) {
+		// Calculate expected checksum
+		expectedChecksum, err := calculateCRC64NVME(testData)
+		if err != nil {
+			t.Fatalf("Failed to calculate checksum: %v", err)
+		}
+
+		req, _ := http.NewRequest("PUT", fmt.Sprintf("http://%s/%s/validated-object", ts.endpoint, bucketName), bytes.NewReader(testData))
+		req.Header.Set("Content-Type", "text/plain")
+		req.Header.Set("x-amz-checksum-crc64nvme", expectedChecksum)
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Failed to put object: %v", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			t.Errorf("Expected status 200, got %d: %s", resp.StatusCode, string(body))
+		}
+
+		// Verify the returned checksum matches
+		returnedChecksum := resp.Header.Get("x-amz-checksum-crc64nvme")
+		if returnedChecksum != expectedChecksum {
+			t.Errorf("Expected checksum %s, got %s", expectedChecksum, returnedChecksum)
+		}
+	})
+
+	t.Run("Put object with invalid CRC64NVME checksum", func(t *testing.T) {
+		req, _ := http.NewRequest("PUT", fmt.Sprintf("http://%s/%s/invalid-checksum", ts.endpoint, bucketName), bytes.NewReader(testData))
+		req.Header.Set("Content-Type", "text/plain")
+		req.Header.Set("x-amz-checksum-crc64nvme", "AAAAAAAAAAAAA==") // Invalid checksum
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Failed to put object: %v", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("Expected status 400, got %d", resp.StatusCode)
+		}
+
+		// Verify error response contains InvalidDigest
+		body, _ := io.ReadAll(resp.Body)
+		if !strings.Contains(string(body), "InvalidDigest") {
+			t.Errorf("Expected InvalidDigest error, got: %s", string(body))
+		}
+	})
+}
+
+// Helper function to calculate CRC64NVME checksum
+// This mirrors the implementation in pkg/checksum/checksum.go
+func calculateCRC64NVME(data []byte) (string, error) {
+	table := crc64.MakeTable(0x9A6C9329AC4BC9B5)
+	h := crc64.New(table)
+	h.Write(data)
+	sum := h.Sum64()
+
+	bytes := make([]byte, 8)
+	bytes[0] = byte(sum >> 56)
+	bytes[1] = byte(sum >> 48)
+	bytes[2] = byte(sum >> 40)
+	bytes[3] = byte(sum >> 32)
+	bytes[4] = byte(sum >> 24)
+	bytes[5] = byte(sum >> 16)
+	bytes[6] = byte(sum >> 8)
+	bytes[7] = byte(sum)
+
+	return base64.StdEncoding.EncodeToString(bytes), nil
+}
+
+// TestChecksumWithAWSSDK tests checksum validation using AWS SDK v2
+func TestChecksumWithAWSSDK(t *testing.T) {
+	ts := setupTestServer(t)
+	defer ts.cleanup()
+
+	ctx := context.Background()
+	bucketName := "aws-sdk-checksum-test"
+	testData := []byte("Test data for AWS SDK checksum validation")
+
+	// Create AWS SDK v2 client
+	cfg := aws.Config{
+		Region: "us-east-1",
+		Credentials: credentials.NewStaticCredentialsProvider(
+			"test",
+			"test",
+			"",
+		),
+		EndpointResolverWithOptions: aws.EndpointResolverWithOptionsFunc(
+			func(service, region string, options ...interface{}) (aws.Endpoint, error) {
+				return aws.Endpoint{
+					URL:               "http://" + ts.endpoint,
+					HostnameImmutable: true,
+				}, nil
+			},
+		),
+	}
+
+	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
+		o.UsePathStyle = true
+	})
+
+	// Create bucket
+	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{
+		Bucket: aws.String(bucketName),
+	})
+	if err != nil {
+		t.Fatalf("Failed to create bucket: %v", err)
+	}
+
+	t.Run("PutObject with SDK returns checksum in response", func(t *testing.T) {
+		objectKey := "test-object-1"
+
+		putResp, err := client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(objectKey),
+			Body:   bytes.NewReader(testData),
+		})
+		if err != nil {
+			t.Fatalf("Failed to put object: %v", err)
+		}
+
+		// Check that ETag is returned
+		if putResp.ETag == nil || *putResp.ETag == "" {
+			t.Error("Expected ETag in PutObject response")
+		}
+
+		// Note: AWS SDK v2 doesn't automatically expose custom checksum headers
+		// in the standard response, but they should be in the HTTP headers
+	})
+
+	t.Run("GetObject returns object with correct checksum", func(t *testing.T) {
+		objectKey := "test-object-2"
+
+		// Put object first
+		_, err := client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(objectKey),
+			Body:   bytes.NewReader(testData),
+		})
+		if err != nil {
+			t.Fatalf("Failed to put object: %v", err)
+		}
+
+		// Get object
+		getResp, err := client.GetObject(ctx, &s3.GetObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(objectKey),
+		})
+		if err != nil {
+			t.Fatalf("Failed to get object: %v", err)
+		}
+		defer getResp.Body.Close()
+
+		// Read and verify content
+		content, err := io.ReadAll(getResp.Body)
+		if err != nil {
+			t.Fatalf("Failed to read object body: %v", err)
+		}
+
+		if !bytes.Equal(content, testData) {
+			t.Errorf("Content mismatch: expected %s, got %s", string(testData), string(content))
+		}
+
+		// Check ETag
+		if getResp.ETag == nil || *getResp.ETag == "" {
+			t.Error("Expected ETag in GetObject response")
+		}
+	})
+
+	t.Run("HeadObject returns checksum metadata", func(t *testing.T) {
+		objectKey := "test-object-3"
+
+		// Put object first
+		_, err := client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(objectKey),
+			Body:   bytes.NewReader(testData),
+		})
+		if err != nil {
+			t.Fatalf("Failed to put object: %v", err)
+		}
+
+		// Head object
+		headResp, err := client.HeadObject(ctx, &s3.HeadObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(objectKey),
+		})
+		if err != nil {
+			t.Fatalf("Failed to head object: %v", err)
+		}
+
+		// Check ETag
+		if headResp.ETag == nil || *headResp.ETag == "" {
+			t.Error("Expected ETag in HeadObject response")
+		}
+
+		// Check content length
+		if headResp.ContentLength == nil || *headResp.ContentLength != int64(len(testData)) {
+			t.Errorf("Expected ContentLength %d, got %v", len(testData), headResp.ContentLength)
+		}
+	})
+
+	t.Run("Multiple objects with different checksums", func(t *testing.T) {
+		testCases := []struct {
+			key  string
+			data []byte
+		}{
+			{"small-object", []byte("small")},
+			{"medium-object", []byte("This is a medium sized test object for checksum validation")},
+			{"large-object", bytes.Repeat([]byte("Large test data "), 1000)},
+		}
+
+		for _, tc := range testCases {
+			t.Run(tc.key, func(t *testing.T) {
+				// Put object
+				putResp, err := client.PutObject(ctx, &s3.PutObjectInput{
+					Bucket: aws.String(bucketName),
+					Key:    aws.String(tc.key),
+					Body:   bytes.NewReader(tc.data),
+				})
+				if err != nil {
+					t.Fatalf("Failed to put object: %v", err)
+				}
+
+				if putResp.ETag == nil {
+					t.Error("Expected ETag in response")
+				}
+
+				// Get object and verify
+				getResp, err := client.GetObject(ctx, &s3.GetObjectInput{
+					Bucket: aws.String(bucketName),
+					Key:    aws.String(tc.key),
+				})
+				if err != nil {
+					t.Fatalf("Failed to get object: %v", err)
+				}
+				defer getResp.Body.Close()
+
+				content, err := io.ReadAll(getResp.Body)
+				if err != nil {
+					t.Fatalf("Failed to read content: %v", err)
+				}
+
+				if !bytes.Equal(content, tc.data) {
+					t.Error("Content mismatch after round-trip")
+				}
+			})
+		}
+	})
+
+	t.Run("Verify CRC64NVME in response headers via raw HTTP", func(t *testing.T) {
+		// AWS SDK v2 doesn't natively support CRC64NVME, so we need to verify
+		// the custom header is present by making a raw HTTP request
+		objectKey := "crc64nvme-test"
+
+		// First, put an object using SDK
+		_, err := client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(objectKey),
+			Body:   bytes.NewReader(testData),
+		})
+		if err != nil {
+			t.Fatalf("Failed to put object: %v", err)
+		}
+
+		// Make raw HTTP HEAD request to check headers
+		req, _ := http.NewRequest("HEAD", fmt.Sprintf("http://%s/%s/%s", ts.endpoint, bucketName, objectKey), nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Failed to head object: %v", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("Expected status 200, got %d", resp.StatusCode)
+		}
+
+		// Verify CRC64NVME header is present
+		crc64Header := resp.Header.Get("x-amz-checksum-crc64nvme")
+		if crc64Header == "" {
+			t.Error("Expected x-amz-checksum-crc64nvme header in response")
+		} else {
+			t.Logf("CRC64NVME checksum: %s", crc64Header)
+		}
+
+		// Verify it matches what we expect
+		expectedCRC64, err := calculateCRC64NVME(testData)
+		if err != nil {
+			t.Fatalf("Failed to calculate expected CRC64: %v", err)
+		}
+
+		if crc64Header != expectedCRC64 {
+			t.Errorf("CRC64NVME mismatch: expected %s, got %s", expectedCRC64, crc64Header)
+		}
+	})
+
+	t.Run("PUT with custom CRC64NVME header and verify", func(t *testing.T) {
+		objectKey := "crc64nvme-validated"
+
+		// Calculate expected checksum
+		expectedCRC64, err := calculateCRC64NVME(testData)
+		if err != nil {
+			t.Fatalf("Failed to calculate CRC64: %v", err)
+		}
+
+		// Make raw HTTP PUT request with checksum header
+		req, _ := http.NewRequest("PUT", fmt.Sprintf("http://%s/%s/%s", ts.endpoint, bucketName, objectKey), bytes.NewReader(testData))
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set("x-amz-checksum-crc64nvme", expectedCRC64)
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Failed to put object: %v", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			t.Errorf("Expected status 200, got %d: %s", resp.StatusCode, string(body))
+		}
+
+		// Verify response includes the checksum
+		returnedCRC64 := resp.Header.Get("x-amz-checksum-crc64nvme")
+		if returnedCRC64 != expectedCRC64 {
+			t.Errorf("Expected returned checksum %s, got %s", expectedCRC64, returnedCRC64)
+		}
+
+		// Verify object can be retrieved correctly using SDK
+		getResp, err := client.GetObject(ctx, &s3.GetObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(objectKey),
+		})
+		if err != nil {
+			t.Fatalf("Failed to get object via SDK: %v", err)
+		}
+		defer getResp.Body.Close()
+
+		content, err := io.ReadAll(getResp.Body)
+		if err != nil {
+			t.Fatalf("Failed to read content: %v", err)
+		}
+
+		if !bytes.Equal(content, testData) {
+			t.Error("Content mismatch after validation")
+		}
+	})
+
+	t.Run("PUT with invalid CRC64NVME should fail", func(t *testing.T) {
+		objectKey := "crc64nvme-invalid"
+
+		// Make raw HTTP PUT request with WRONG checksum
+		req, _ := http.NewRequest("PUT", fmt.Sprintf("http://%s/%s/%s", ts.endpoint, bucketName, objectKey), bytes.NewReader(testData))
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set("x-amz-checksum-crc64nvme", "AAAAAAAAAAAAA==") // Invalid checksum
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Failed to put object: %v", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("Expected status 400, got %d", resp.StatusCode)
+		}
+
+		body, _ := io.ReadAll(resp.Body)
+		if !strings.Contains(string(body), "InvalidDigest") {
+			t.Errorf("Expected InvalidDigest error, got: %s", string(body))
+		}
+
+		// Verify object was NOT created
+		_, err = client.HeadObject(ctx, &s3.HeadObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(objectKey),
+		})
+		if err == nil {
+			t.Error("Expected object to not exist after failed checksum validation")
 		}
 	})
 }

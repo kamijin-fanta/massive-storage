@@ -5,9 +5,26 @@ import (
 	"time"
 )
 
+// ChecksumAlgorithm represents supported checksum algorithms
+type ChecksumAlgorithm string
+
+const (
+	ChecksumAlgorithmMD5        ChecksumAlgorithm = "MD5"
+	ChecksumAlgorithmCRC64NVME  ChecksumAlgorithm = "CRC64NVME"
+)
+
+// Checksums holds multiple checksum values for an object
+type Checksums struct {
+	// MD5 is the MD5 hash (hex encoded)
+	MD5 string `json:"md5,omitempty"`
+	// CRC64NVME is the CRC64 hash using NVMe polynomial (base64 encoded)
+	CRC64NVME string `json:"crc64nvme,omitempty"`
+}
+
 // ObjectMetadata holds metadata for an object
 type ObjectMetadata struct {
 	// ETag is the MD5 hash of the object (hex encoded)
+	// Note: For backward compatibility, this is still used as the primary identifier
 	ETag string `json:"etag"`
 	// ContentType is the MIME type of the object
 	ContentType string `json:"content_type"`
@@ -17,6 +34,8 @@ type ObjectMetadata struct {
 	LastModified time.Time `json:"last_modified"`
 	// CustomMetadata holds user-defined metadata (x-amz-meta-* headers)
 	CustomMetadata map[string]string `json:"custom_metadata,omitempty"`
+	// Checksums holds additional checksum values beyond ETag/MD5
+	Checksums *Checksums `json:"checksums,omitempty"`
 }
 
 // BucketInfo holds information about a bucket

@@ -1,8 +1,6 @@
 package storage
 
 import (
-	"crypto/md5"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kamijin-fanta/massive-storage/pkg/checksum"
 	storageerrors "github.com/kamijin-fanta/massive-storage/pkg/errors"
 )
 
@@ -291,9 +290,9 @@ func (fs *LocalFS) PutObject(bucket, key string, data io.Reader, metadata Object
 	tempPath := tempFile.Name()
 	defer os.Remove(tempPath) // Clean up temp file if something goes wrong
 
-	// Calculate MD5 while writing
-	hash := md5.New()
-	multiWriter := io.MultiWriter(tempFile, hash)
+	// Calculate checksums while writing (always calculate MD5 and CRC64NVME)
+	checksumCalc := checksum.NewCalculator("MD5", "CRC64NVME")
+	multiWriter := io.MultiWriter(tempFile, checksumCalc)
 
 	written, err := io.Copy(multiWriter, data)
 	if err != nil {
@@ -307,8 +306,15 @@ func (fs *LocalFS) PutObject(bucket, key string, data io.Reader, metadata Object
 
 	// Update metadata
 	metadata.Size = written
-	metadata.ETag = hex.EncodeToString(hash.Sum(nil))
+	metadata.ETag = checksumCalc.MD5Hex()
 	metadata.LastModified = time.Now().UTC()
+
+	// Store additional checksums
+	if metadata.Checksums == nil {
+		metadata.Checksums = &Checksums{}
+	}
+	metadata.Checksums.MD5 = checksumCalc.MD5Hex()
+	metadata.Checksums.CRC64NVME = checksumCalc.CRC64NVMEBase64()
 
 	// Save metadata
 	if err := fs.saveMetadata(bucket, key, metadata); err != nil {

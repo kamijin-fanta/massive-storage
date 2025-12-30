@@ -1,6 +1,7 @@
 package s3
 
 import (
+	"bytes"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/kamijin-fanta/massive-storage/pkg/checksum"
 	"github.com/kamijin-fanta/massive-storage/pkg/storage"
 )
 
@@ -313,6 +315,13 @@ func (h *Handler) handleHeadObject(w http.ResponseWriter, r *http.Request, bucke
 	w.Header().Set("ETag", fmt.Sprintf(`"%s"`, metadata.ETag))
 	w.Header().Set("Last-Modified", metadata.LastModified.UTC().Format(http.TimeFormat))
 
+	// Add checksum headers if available
+	if metadata.Checksums != nil {
+		if metadata.Checksums.CRC64NVME != "" {
+			w.Header().Set("x-amz-checksum-crc64nvme", metadata.Checksums.CRC64NVME)
+		}
+	}
+
 	// Add custom metadata headers
 	for k, v := range metadata.CustomMetadata {
 		w.Header().Set("x-amz-meta-"+k, v)
@@ -336,6 +345,13 @@ func (h *Handler) handleGetObject(w http.ResponseWriter, r *http.Request, bucket
 	w.Header().Set("ETag", fmt.Sprintf(`"%s"`, metadata.ETag))
 	w.Header().Set("Last-Modified", metadata.LastModified.UTC().Format(http.TimeFormat))
 
+	// Add checksum headers if available
+	if metadata.Checksums != nil {
+		if metadata.Checksums.CRC64NVME != "" {
+			w.Header().Set("x-amz-checksum-crc64nvme", metadata.Checksums.CRC64NVME)
+		}
+	}
+
 	// Add custom metadata headers
 	for k, v := range metadata.CustomMetadata {
 		w.Header().Set("x-amz-meta-"+k, v)
@@ -352,6 +368,9 @@ func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, bucket
 		contentType = "application/octet-stream"
 	}
 
+	// Check for client-provided checksums
+	expectedCRC64NVME := r.Header.Get("x-amz-checksum-crc64nvme")
+
 	// Parse custom metadata from x-amz-meta-* headers
 	customMetadata := make(map[string]string)
 	for k, v := range r.Header {
@@ -363,22 +382,55 @@ func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, bucket
 		}
 	}
 
+	// If checksum validation is requested, read body into memory for validation
+	var bodyReader io.Reader = r.Body
+	if expectedCRC64NVME != "" {
+		// Read body into buffer
+		bodyBytes, err := io.ReadAll(r.Body)
+		if err != nil {
+			WriteErrorResponse(w, ErrCodeInternalError, "/"+bucket+"/"+key)
+			return
+		}
+
+		// Validate CRC64NVME
+		actualCRC64, err := checksum.CalculateCRC64NVME(bytes.NewReader(bodyBytes))
+		if err != nil {
+			WriteErrorResponse(w, ErrCodeInternalError, "/"+bucket+"/"+key)
+			return
+		}
+
+		if actualCRC64 != expectedCRC64NVME {
+			WriteErrorResponse(w, ErrCodeInvalidDigest, "/"+bucket+"/"+key)
+			return
+		}
+
+		// Use buffer as body reader
+		bodyReader = bytes.NewReader(bodyBytes)
+	}
+
 	metadata := storage.ObjectMetadata{
 		ContentType:    contentType,
 		CustomMetadata: customMetadata,
 	}
 
-	err := h.storage.PutObject(bucket, key, r.Body, metadata)
+	err := h.storage.PutObject(bucket, key, bodyReader, metadata)
 	if err != nil {
 		errCode := ConvertStorageError(err)
 		WriteErrorResponse(w, errCode, "/"+bucket+"/"+key)
 		return
 	}
 
-	// Get the object metadata to return ETag
+	// Get the object metadata to return ETag and checksums
 	objMeta, err := h.storage.HeadObject(bucket, key)
 	if err == nil {
 		w.Header().Set("ETag", fmt.Sprintf(`"%s"`, objMeta.ETag))
+
+		// Add checksum headers if available
+		if objMeta.Checksums != nil {
+			if objMeta.Checksums.CRC64NVME != "" {
+				w.Header().Set("x-amz-checksum-crc64nvme", objMeta.Checksums.CRC64NVME)
+			}
+		}
 	}
 
 	w.WriteHeader(http.StatusOK)

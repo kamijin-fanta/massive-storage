@@ -98,6 +98,13 @@ var (
 		Message:    "Your request was missing a required header",
 		HTTPStatus: http.StatusBadRequest,
 	}
+
+	// ErrCodeInvalidDigest - checksum mismatch
+	ErrCodeInvalidDigest = S3ErrorCode{
+		Code:       "InvalidDigest",
+		Message:    "The Content-MD5 or checksum value you specified did not match what we received",
+		HTTPStatus: http.StatusBadRequest,
+	}
 )
 
 // WriteErrorResponse writes an S3-compatible error response
