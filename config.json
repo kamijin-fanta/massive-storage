@@ -1,0 +1,8 @@
+{
+  "DataDir": "./data",
+  "ListenAddr": ":8080",
+  "AccessKey": "cfd885dbdc5570ce",
+  "SecretKey": "5a1d11773884ba1224a557cf5b3129c7",
+  "EnableAuth": true,
+  "MaxObjectSize": 5368709120
+}

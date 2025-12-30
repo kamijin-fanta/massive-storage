@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+
+	"github.com/urfave/cli/v2"
 )
 
 // Config holds the application configuration
@@ -120,5 +122,142 @@ func (c *Config) SaveToFile(path string) error {
 		return fmt.Errorf("failed to write config file: %w", err)
 	}
 
+	return nil
+}
+
+// LoadConfigWithCLI loads configuration with CLI context priority:
+// 1. CLI flags (highest priority)
+// 2. Environment variables
+// 3. JSON config file
+// 4. Default values (lowest priority)
+func LoadConfigWithCLI(c *cli.Context) (*Config, error) {
+	// Check if config flag was explicitly set by user
+	configExplicitlySet := c.IsSet("config")
+	configPath := c.String("config")
+	if configPath == "" {
+		configPath = "config.json"
+	}
+
+	// Try to load from file
+	config, err := loadFromFile(configPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			// If config was explicitly set but file doesn't exist, return error
+			if configExplicitlySet {
+				return nil, fmt.Errorf("config file not found: %s", configPath)
+			}
+			// If using default path and file doesn't exist, continue without error
+			config = &Config{}
+		} else {
+			// Other errors (permission denied, parse error, etc.) are always errors
+			return nil, fmt.Errorf("failed to load config file: %w", err)
+		}
+	}
+
+	// If file doesn't exist and wasn't explicitly set, create default config
+	if config == nil {
+		config = &Config{}
+	}
+
+	// Apply environment variables
+	applyEnvironmentVariables(config)
+
+	// Apply CLI flags (highest priority)
+	applyCLIFlags(config, c)
+
+	// Set defaults for unset values
+	applyDefaults(config)
+
+	// Validate configuration
+	if err := validateConfig(config); err != nil {
+		return nil, err
+	}
+
+	return config, nil
+}
+
+// applyDefaults sets default values for configuration fields that are not set
+func applyDefaults(config *Config) {
+	if config.DataDir == "" {
+		config.DataDir = "./data"
+	}
+	if config.ListenAddr == "" {
+		config.ListenAddr = ":8080"
+	}
+	if config.MaxObjectSize == 0 {
+		config.MaxObjectSize = 5 * 1024 * 1024 * 1024 // 5GB
+	}
+}
+
+// applyEnvironmentVariables applies environment variable overrides
+func applyEnvironmentVariables(config *Config) {
+	if dataDir := os.Getenv("DATA_DIR"); dataDir != "" {
+		config.DataDir = dataDir
+	}
+
+	if listenAddr := os.Getenv("LISTEN_ADDR"); listenAddr != "" {
+		config.ListenAddr = listenAddr
+	}
+
+	if accessKey := os.Getenv("ACCESS_KEY"); accessKey != "" {
+		config.AccessKey = accessKey
+	}
+
+	if secretKey := os.Getenv("SECRET_KEY"); secretKey != "" {
+		config.SecretKey = secretKey
+	}
+
+	if maxSize := os.Getenv("MAX_OBJECT_SIZE"); maxSize != "" {
+		var size int64
+		if _, err := fmt.Sscanf(maxSize, "%d", &size); err == nil && size > 0 {
+			config.MaxObjectSize = size
+		}
+	}
+
+	// Handle ENABLE_AUTH environment variable
+	if envAuth := os.Getenv("ENABLE_AUTH"); envAuth != "" {
+		config.EnableAuth = envAuth == "true"
+	} else if config.AccessKey == "" || config.SecretKey == "" {
+		config.EnableAuth = false
+	} else {
+		config.EnableAuth = true
+	}
+}
+
+// applyCLIFlags applies CLI flag overrides (highest priority)
+func applyCLIFlags(config *Config, c *cli.Context) {
+	if c.IsSet("data-dir") {
+		config.DataDir = c.String("data-dir")
+	}
+	if c.IsSet("listen") {
+		config.ListenAddr = c.String("listen")
+	}
+	if c.IsSet("access-key") {
+		config.AccessKey = c.String("access-key")
+	}
+	if c.IsSet("secret-key") {
+		config.SecretKey = c.String("secret-key")
+	}
+	if c.IsSet("max-object-size") {
+		config.MaxObjectSize = c.Int64("max-object-size")
+	}
+
+	// Handle enable-auth flag
+	if c.IsSet("enable-auth") {
+		config.EnableAuth = c.Bool("enable-auth")
+	} else if config.AccessKey != "" && config.SecretKey != "" {
+		// Auto-detect: enable if both keys are present
+		config.EnableAuth = true
+	}
+}
+
+// validateConfig validates the configuration
+func validateConfig(config *Config) error {
+	if config.EnableAuth && (config.AccessKey == "" || config.SecretKey == "") {
+		return fmt.Errorf("authentication is enabled but ACCESS_KEY or SECRET_KEY is not set")
+	}
+	if config.MaxObjectSize <= 0 {
+		return fmt.Errorf("max-object-size must be positive, got %d", config.MaxObjectSize)
+	}
 	return nil
 }
