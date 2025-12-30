@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -185,7 +186,9 @@ func (sv *SignatureVerifier) createCanonicalRequest(r *http.Request, signedHeade
 	method := r.Method
 
 	// Canonical URI
-	canonicalURI := r.URL.Path
+	// The path is already URL-decoded by Go's http package, so we need to
+	// re-encode it according to AWS Signature V4 requirements
+	canonicalURI := r.URL.EscapedPath()
 	if canonicalURI == "" {
 		canonicalURI = "/"
 	}
@@ -218,6 +221,10 @@ func (sv *SignatureVerifier) createCanonicalRequest(r *http.Request, signedHeade
 			hasher := sha256.New()
 			payloadHash = hex.EncodeToString(hasher.Sum(nil))
 		}
+	} else if payloadHash == "UNSIGNED-PAYLOAD" {
+		// If the client explicitly sets UNSIGNED-PAYLOAD, we must use it as-is
+		// This is common with streaming uploads where the body can't be read twice
+		// The payload hash should remain "UNSIGNED-PAYLOAD" for signature verification
 	}
 
 	canonicalRequest := fmt.Sprintf("%s\n%s\n%s\n%s\n%s\n%s",
@@ -250,8 +257,11 @@ func (sv *SignatureVerifier) getCanonicalQueryString(r *http.Request) string {
 		values := queryParams[k]
 		sort.Strings(values) // Sort values as well
 		for _, v := range values {
-			// URL encode both key and value
-			pairs = append(pairs, fmt.Sprintf("%s=%s", k, v))
+			// URL encode both key and value according to AWS Signature V4 spec
+			// Use QueryEscape which is compatible with AWS signing requirements
+			encodedKey := url.QueryEscape(k)
+			encodedValue := url.QueryEscape(v)
+			pairs = append(pairs, fmt.Sprintf("%s=%s", encodedKey, encodedValue))
 		}
 	}
 

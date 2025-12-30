@@ -650,7 +650,35 @@ func TestWithAuthentication(t *testing.T) {
 			t.Errorf("Expected 1 bucket, got %d", len(buckets))
 		}
 
+		// Put some objects
+		_, err = client.PutObject(ctx, bucketName, "test-obj-1.txt",
+			strings.NewReader("content 1"), 9, minio.PutObjectOptions{})
+		if err != nil {
+			t.Fatalf("PutObject failed: %v", err)
+		}
+
+		_, err = client.PutObject(ctx, bucketName, "test-obj-2.txt",
+			strings.NewReader("content 2"), 9, minio.PutObjectOptions{})
+		if err != nil {
+			t.Fatalf("PutObject failed: %v", err)
+		}
+
+		// Test ListObjectsV2 with authentication
+		objectsCh := client.ListObjects(ctx, bucketName, minio.ListObjectsOptions{})
+		count := 0
+		for obj := range objectsCh {
+			if obj.Err != nil {
+				t.Fatalf("ListObjects error: %v", obj.Err)
+			}
+			count++
+		}
+		if count != 2 {
+			t.Errorf("Expected 2 objects, got %d", count)
+		}
+
 		// Cleanup
+		client.RemoveObject(ctx, bucketName, "test-obj-1.txt", minio.RemoveObjectOptions{})
+		client.RemoveObject(ctx, bucketName, "test-obj-2.txt", minio.RemoveObjectOptions{})
 		client.RemoveBucket(ctx, bucketName)
 	})
 
@@ -712,7 +740,43 @@ func TestWithAuthentication(t *testing.T) {
 			t.Errorf("Expected at least 1 bucket, got %d", len(result.Buckets))
 		}
 
+		// Put some objects
+		_, err = client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String("test-object-1.txt"),
+			Body:   bytes.NewReader([]byte("test content 1")),
+		})
+		if err != nil {
+			t.Fatalf("PutObject failed: %v", err)
+		}
+
+		_, err = client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String("test-object-2.txt"),
+			Body:   bytes.NewReader([]byte("test content 2")),
+		})
+		if err != nil {
+			t.Fatalf("PutObject failed: %v", err)
+		}
+
+		// Test ListObjectsV2 with authentication
+		listResult, err := client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+			Bucket: aws.String(bucketName),
+		})
+		if err != nil {
+			t.Fatalf("ListObjectsV2 failed: %v", err)
+		}
+		if *listResult.KeyCount != 2 {
+			t.Errorf("Expected 2 objects, got %d", *listResult.KeyCount)
+		}
+
 		// Cleanup
+		for _, obj := range listResult.Contents {
+			client.DeleteObject(ctx, &s3.DeleteObjectInput{
+				Bucket: aws.String(bucketName),
+				Key:    obj.Key,
+			})
+		}
 		client.DeleteBucket(ctx, &s3.DeleteBucketInput{
 			Bucket: aws.String(bucketName),
 		})
