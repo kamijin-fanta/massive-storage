@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/kamijin-fanta/massive-storage/pkg/checksum"
+	"github.com/kamijin-fanta/massive-storage/pkg/chunked"
 	"github.com/kamijin-fanta/massive-storage/pkg/storage"
 )
 
@@ -299,6 +300,45 @@ func (h *Handler) handleListObjectsV2(w http.ResponseWriter, r *http.Request, bu
 
 // handleObjectOperation handles object-level operations
 func (h *Handler) handleObjectOperation(w http.ResponseWriter, r *http.Request, bucket, key string) {
+	query := r.URL.Query()
+
+	// Check for multipart upload operations
+	if _, hasUploads := query["uploads"]; hasUploads {
+		// InitiateMultipartUpload
+		if r.Method == http.MethodPost {
+			h.handleInitiateMultipartUpload(w, r, bucket, key)
+			return
+		}
+		WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket+"/"+key)
+		return
+	}
+
+	uploadID := query.Get("uploadId")
+	if uploadID != "" {
+		partNumberStr := query.Get("partNumber")
+
+		if partNumberStr != "" {
+			// UploadPart
+			if r.Method == http.MethodPut {
+				h.handleUploadPart(w, r, bucket, key, uploadID, partNumberStr)
+				return
+			}
+		} else {
+			// CompleteMultipartUpload or AbortMultipartUpload
+			switch r.Method {
+			case http.MethodPost:
+				h.handleCompleteMultipartUpload(w, r, bucket, key, uploadID)
+				return
+			case http.MethodDelete:
+				h.handleAbortMultipartUpload(w, r, bucket, key, uploadID)
+				return
+			}
+		}
+		WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket+"/"+key)
+		return
+	}
+
+	// Regular object operations
 	switch r.Method {
 	case http.MethodHead:
 		// HeadObject
@@ -379,14 +419,45 @@ func (h *Handler) handleGetObject(w http.ResponseWriter, r *http.Request, bucket
 
 // handlePutObject handles PUT /{bucket}/{key}
 func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
+	// Handle aws-chunked encoding
+	var bodyReader io.Reader = r.Body
+	var trailers map[string]string
+	var decodedContentLength int64 = r.ContentLength
+
+	contentEncoding := r.Header.Get("Content-Encoding")
+	if strings.Contains(contentEncoding, "aws-chunked") {
+		// Validate x-amz-content-sha256 header for aws-chunked
+		contentSHA256 := r.Header.Get("x-amz-content-sha256")
+		if !strings.HasPrefix(contentSHA256, "STREAMING-AWS4-") {
+			WriteErrorResponse(w, ErrCodeInvalidRequest, "/"+bucket+"/"+key)
+			return
+		}
+
+		// Get decoded content length
+		if decodedLen := r.Header.Get("x-amz-decoded-content-length"); decodedLen != "" {
+			if parsed, err := strconv.ParseInt(decodedLen, 10, 64); err == nil {
+				decodedContentLength = parsed
+			}
+		}
+
+		// Create chunked reader
+		chunkedReader := chunked.NewChunkedReader(r.Body)
+		bodyReader = chunkedReader
+
+		// Defer trailer extraction
+		defer func() {
+			trailers = chunkedReader.Trailers()
+		}()
+	}
+
 	// Check Content-Length to prevent resource exhaustion
-	contentLength := r.ContentLength
-	if contentLength < 0 {
+	contentLength := decodedContentLength
+	if contentLength < 0 && !strings.Contains(contentEncoding, "aws-chunked") {
 		WriteErrorResponse(w, ErrCodeMissingContentLength, "/"+bucket+"/"+key)
 		return
 	}
 
-	if h.maxObjectSize > 0 && contentLength > h.maxObjectSize {
+	if h.maxObjectSize > 0 && contentLength > 0 && contentLength > h.maxObjectSize {
 		WriteErrorResponse(w, ErrCodeEntityTooLarge, "/"+bucket+"/"+key)
 		return
 	}
@@ -411,8 +482,8 @@ func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, bucket
 	}
 
 	// If checksum validation is requested, read body into memory for validation
-	var bodyReader io.Reader = r.Body
-	if expectedCRC64NVME != "" {
+	// Note: bodyReader is already set from aws-chunked handling above if applicable
+	if expectedCRC64NVME != "" && !strings.Contains(contentEncoding, "aws-chunked") {
 		// Read body into buffer
 		bodyBytes, err := io.ReadAll(r.Body)
 		if err != nil {
@@ -446,6 +517,23 @@ func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, bucket
 		errCode := ConvertStorageError(err)
 		WriteErrorResponse(w, errCode, "/"+bucket+"/"+key)
 		return
+	}
+
+	// Validate trailer checksums if present (from aws-chunked encoding)
+	if len(trailers) > 0 {
+		// Get the stored object metadata for checksum comparison
+		objMeta, err := h.storage.HeadObject(bucket, key)
+		if err == nil && objMeta.Checksums != nil {
+			// Validate trailer checksums
+			if trailerCRC64 := trailers["x-amz-checksum-crc64nvme"]; trailerCRC64 != "" {
+				if objMeta.Checksums.CRC64NVME != trailerCRC64 {
+					// Checksum mismatch - delete the object and return error
+					h.storage.DeleteObject(bucket, key)
+					WriteErrorResponse(w, ErrCodeInvalidDigest, "/"+bucket+"/"+key)
+					return
+				}
+			}
+		}
 	}
 
 	// Get the object metadata to return ETag and checksums
@@ -508,4 +596,204 @@ func (h *Handler) handleAuthError(w http.ResponseWriter, r *http.Request, err er
 	}
 
 	WriteErrorResponse(w, errCode, r.URL.Path)
+}
+
+// handleInitiateMultipartUpload handles POST /{bucket}/{key}?uploads
+func (h *Handler) handleInitiateMultipartUpload(w http.ResponseWriter, r *http.Request, bucket, key string) {
+	contentType := r.Header.Get("Content-Type")
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+
+	// Parse custom metadata from headers
+	customMetadata := make(map[string]string)
+	for headerKey, values := range r.Header {
+		if strings.HasPrefix(strings.ToLower(headerKey), "x-amz-meta-") {
+			metaKey := headerKey[len("x-amz-meta-"):]
+			if len(values) > 0 {
+				customMetadata[metaKey] = values[0]
+			}
+		}
+	}
+
+	metadata := storage.ObjectMetadata{
+		ContentType:    contentType,
+		CustomMetadata: customMetadata,
+	}
+
+	uploadID, err := h.storage.InitiateMultipartUpload(bucket, key, metadata)
+	if err != nil {
+		errCode := ConvertStorageError(err)
+		WriteErrorResponse(w, errCode, "/"+bucket+"/"+key)
+		return
+	}
+
+	result := InitiateMultipartUploadResult{
+		Bucket:   bucket,
+		Key:      key,
+		UploadID: uploadID,
+	}
+
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusOK)
+	xml.NewEncoder(w).Encode(result)
+}
+
+// handleUploadPart handles PUT /{bucket}/{key}?uploadId=...&partNumber=...
+func (h *Handler) handleUploadPart(w http.ResponseWriter, r *http.Request, bucket, key, uploadID, partNumberStr string) {
+	// Parse part number
+	partNumber, err := strconv.Atoi(partNumberStr)
+	if err != nil || partNumber < 1 || partNumber > 10000 {
+		WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket+"/"+key)
+		return
+	}
+
+	// Handle aws-chunked encoding
+	var reader io.Reader = r.Body
+	var trailers map[string]string
+	var decodedContentLength int64 = r.ContentLength
+
+	contentEncoding := r.Header.Get("Content-Encoding")
+	if strings.Contains(contentEncoding, "aws-chunked") {
+		// Validate x-amz-content-sha256 header for aws-chunked
+		contentSHA256 := r.Header.Get("x-amz-content-sha256")
+		if !strings.HasPrefix(contentSHA256, "STREAMING-AWS4-") {
+			WriteErrorResponse(w, ErrCodeInvalidRequest, "/"+bucket+"/"+key)
+			return
+		}
+
+		// Get decoded content length
+		if decodedLen := r.Header.Get("x-amz-decoded-content-length"); decodedLen != "" {
+			if parsed, err := strconv.ParseInt(decodedLen, 10, 64); err == nil {
+				decodedContentLength = parsed
+			}
+		}
+
+		// Create chunked reader
+		chunkedReader := chunked.NewChunkedReader(r.Body)
+		reader = chunkedReader
+
+		// Defer trailer extraction
+		defer func() {
+			trailers = chunkedReader.Trailers()
+		}()
+	}
+
+	// Check Content-Length
+	contentLength := decodedContentLength
+	if contentLength < 0 && !strings.Contains(contentEncoding, "aws-chunked") {
+		WriteErrorResponse(w, ErrCodeMissingContentLength, "/"+bucket+"/"+key)
+		return
+	}
+
+	// Maximum part size is 5GB
+	if contentLength > 0 && contentLength > 5*1024*1024*1024 {
+		WriteErrorResponse(w, ErrCodeEntityTooLarge, "/"+bucket+"/"+key)
+		return
+	}
+
+	// Get client-provided checksum if present
+	clientChecksum := r.Header.Get("x-amz-checksum-crc64nvme")
+
+	// Read and validate checksum if provided (only for non-chunked requests)
+	if clientChecksum != "" && !strings.Contains(contentEncoding, "aws-chunked") {
+		// We'll need to buffer the data to validate checksum
+		buf := &bytes.Buffer{}
+		checksumCalc := checksum.NewCalculator("CRC64NVME")
+		multiWriter := io.MultiWriter(buf, checksumCalc)
+
+		if _, err := io.Copy(multiWriter, r.Body); err != nil {
+			WriteErrorResponse(w, ErrCodeInternalError, "/"+bucket+"/"+key)
+			return
+		}
+
+		// Verify checksum
+		calculatedChecksum := checksumCalc.CRC64NVMEBase64()
+		if calculatedChecksum != clientChecksum {
+			WriteErrorResponse(w, ErrCodeInvalidDigest, "/"+bucket+"/"+key)
+			return
+		}
+
+		reader = buf
+	}
+
+	// Upload part
+	partInfo, err := h.storage.UploadPart(bucket, key, uploadID, partNumber, reader)
+	if err != nil {
+		errCode := ConvertStorageError(err)
+		WriteErrorResponse(w, errCode, "/"+bucket+"/"+key)
+		return
+	}
+
+	// Validate trailer checksums if present (from aws-chunked encoding)
+	if len(trailers) > 0 && partInfo.Checksums != nil {
+		if trailerCRC64 := trailers["x-amz-checksum-crc64nvme"]; trailerCRC64 != "" {
+			if partInfo.Checksums.CRC64NVME != trailerCRC64 {
+				WriteErrorResponse(w, ErrCodeInvalidDigest, "/"+bucket+"/"+key)
+				return
+			}
+		}
+	}
+
+	// Set response headers
+	w.Header().Set("ETag", fmt.Sprintf(`"%s"`, partInfo.ETag))
+	if partInfo.Checksums != nil && partInfo.Checksums.CRC64NVME != "" {
+		w.Header().Set("x-amz-checksum-crc64nvme", partInfo.Checksums.CRC64NVME)
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+// handleCompleteMultipartUpload handles POST /{bucket}/{key}?uploadId=...
+func (h *Handler) handleCompleteMultipartUpload(w http.ResponseWriter, r *http.Request, bucket, key, uploadID string) {
+	// Parse request body
+	var req CompleteMultipartUpload
+	if err := xml.NewDecoder(r.Body).Decode(&req); err != nil {
+		WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket+"/"+key)
+		return
+	}
+
+	// Convert to storage.CompletedPart
+	parts := make([]storage.CompletedPart, len(req.Parts))
+	for i, part := range req.Parts {
+		// Remove quotes from ETag if present
+		etag := strings.Trim(part.ETag, `"`)
+		parts[i] = storage.CompletedPart{
+			PartNumber: part.PartNumber,
+			ETag:       etag,
+		}
+	}
+
+	// Complete multipart upload
+	metadata, err := h.storage.CompleteMultipartUpload(bucket, key, uploadID, parts)
+	if err != nil {
+		errCode := ConvertStorageError(err)
+		WriteErrorResponse(w, errCode, "/"+bucket+"/"+key)
+		return
+	}
+
+	// Build location
+	location := fmt.Sprintf("/%s/%s", bucket, key)
+
+	result := CompleteMultipartUploadResult{
+		Location: location,
+		Bucket:   bucket,
+		Key:      key,
+		ETag:     fmt.Sprintf(`"%s"`, metadata.ETag),
+	}
+
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusOK)
+	xml.NewEncoder(w).Encode(result)
+}
+
+// handleAbortMultipartUpload handles DELETE /{bucket}/{key}?uploadId=...
+func (h *Handler) handleAbortMultipartUpload(w http.ResponseWriter, r *http.Request, bucket, key, uploadID string) {
+	err := h.storage.AbortMultipartUpload(bucket, key, uploadID)
+	if err != nil {
+		errCode := ConvertStorageError(err)
+		WriteErrorResponse(w, errCode, "/"+bucket+"/"+key)
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
 }

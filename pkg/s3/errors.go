@@ -119,6 +119,41 @@ var (
 		Message:    "You must provide the Content-Length HTTP header",
 		HTTPStatus: http.StatusLengthRequired,
 	}
+
+	// ErrCodeNoSuchUpload - multipart upload does not exist
+	ErrCodeNoSuchUpload = S3ErrorCode{
+		Code:       "NoSuchUpload",
+		Message:    "The specified multipart upload does not exist",
+		HTTPStatus: http.StatusNotFound,
+	}
+
+	// ErrCodeInvalidPart - one or more parts are invalid
+	ErrCodeInvalidPart = S3ErrorCode{
+		Code:       "InvalidPart",
+		Message:    "One or more of the specified parts could not be found",
+		HTTPStatus: http.StatusBadRequest,
+	}
+
+	// ErrCodeInvalidPartOrder - parts are not in ascending order
+	ErrCodeInvalidPartOrder = S3ErrorCode{
+		Code:       "InvalidPartOrder",
+		Message:    "The list of parts was not in ascending order",
+		HTTPStatus: http.StatusBadRequest,
+	}
+
+	// ErrCodeEntityTooSmall - part is too small
+	ErrCodeEntityTooSmall = S3ErrorCode{
+		Code:       "EntityTooSmall",
+		Message:    "Your proposed upload is smaller than the minimum allowed object size",
+		HTTPStatus: http.StatusBadRequest,
+	}
+
+	// ErrCodeInvalidRequest - invalid request
+	ErrCodeInvalidRequest = S3ErrorCode{
+		Code:       "InvalidRequest",
+		Message:    "The request is invalid",
+		HTTPStatus: http.StatusBadRequest,
+	}
 )
 
 // WriteErrorResponse writes an S3-compatible error response
@@ -150,6 +185,18 @@ func ConvertStorageError(err error) S3ErrorCode {
 		return ErrCodeInvalidBucketName
 	case errors.ErrInvalidObjectKey:
 		return ErrCodeInvalidArgument
+	case errors.ErrInvalidArgument:
+		return ErrCodeInvalidArgument
+	case errors.ErrNoSuchUpload:
+		return ErrCodeNoSuchUpload
+	case errors.ErrInvalidPart:
+		return ErrCodeInvalidPart
+	case errors.ErrInvalidPartOrder:
+		return ErrCodeInvalidPartOrder
+	case errors.ErrEntityTooSmall:
+		return ErrCodeEntityTooSmall
+	case errors.ErrInvalidRequest:
+		return ErrCodeInvalidRequest
 	default:
 		return ErrCodeInternalError
 	}

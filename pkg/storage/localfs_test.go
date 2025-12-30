@@ -357,3 +357,348 @@ func TestObjectWithSubdirectories(t *testing.T) {
 		t.Errorf("Metadata mismatch for nested object")
 	}
 }
+
+// Multipart Upload Tests
+
+func TestInitiateMultipartUpload(t *testing.T) {
+	fs, _ := NewLocalFS(t.TempDir())
+	fs.CreateBucket("test-bucket")
+
+	metadata := ObjectMetadata{
+		ContentType: "application/octet-stream",
+		CustomMetadata: map[string]string{
+			"key1": "value1",
+		},
+	}
+
+	uploadID, err := fs.InitiateMultipartUpload("test-bucket", "test-key", metadata)
+	if err != nil {
+		t.Fatalf("Failed to initiate multipart upload: %v", err)
+	}
+
+	if uploadID == "" {
+		t.Error("Upload ID should not be empty")
+	}
+
+	// Verify session directory was created
+	uploadPath := fs.getUploadPath("test-bucket", uploadID)
+	if _, err := os.Stat(uploadPath); os.IsNotExist(err) {
+		t.Error("Upload directory was not created")
+	}
+
+	// Verify session.json exists
+	sessionPath := fs.getUploadSessionPath("test-bucket", uploadID)
+	if _, err := os.Stat(sessionPath); os.IsNotExist(err) {
+		t.Error("Session metadata was not created")
+	}
+}
+
+func TestUploadPart(t *testing.T) {
+	fs, _ := NewLocalFS(t.TempDir())
+	fs.CreateBucket("test-bucket")
+
+	metadata := ObjectMetadata{ContentType: "application/octet-stream"}
+	uploadID, _ := fs.InitiateMultipartUpload("test-bucket", "test-key", metadata)
+
+	// Upload a part
+	partData := []byte("This is part 1 data")
+	partInfo, err := fs.UploadPart("test-bucket", "test-key", uploadID, 1, bytes.NewReader(partData))
+	if err != nil {
+		t.Fatalf("Failed to upload part: %v", err)
+	}
+
+	if partInfo.PartNumber != 1 {
+		t.Errorf("Expected part number 1, got %d", partInfo.PartNumber)
+	}
+
+	if partInfo.Size != int64(len(partData)) {
+		t.Errorf("Expected size %d, got %d", len(partData), partInfo.Size)
+	}
+
+	if partInfo.ETag == "" {
+		t.Error("ETag should not be empty")
+	}
+
+	if partInfo.Checksums == nil || partInfo.Checksums.CRC64NVME == "" {
+		t.Error("Checksums should be calculated")
+	}
+
+	// Verify part file was created
+	partPath := fs.getPartPath("test-bucket", uploadID, 1)
+	if _, err := os.Stat(partPath); os.IsNotExist(err) {
+		t.Error("Part file was not created")
+	}
+}
+
+func TestUploadPartOverwrite(t *testing.T) {
+	fs, _ := NewLocalFS(t.TempDir())
+	fs.CreateBucket("test-bucket")
+
+	metadata := ObjectMetadata{ContentType: "application/octet-stream"}
+	uploadID, _ := fs.InitiateMultipartUpload("test-bucket", "test-key", metadata)
+
+	// Upload part 1
+	partData1 := []byte("First upload")
+	partInfo1, _ := fs.UploadPart("test-bucket", "test-key", uploadID, 1, bytes.NewReader(partData1))
+
+	// Upload part 1 again (overwrite)
+	partData2 := []byte("Second upload - different data")
+	partInfo2, err := fs.UploadPart("test-bucket", "test-key", uploadID, 1, bytes.NewReader(partData2))
+	if err != nil {
+		t.Fatalf("Failed to overwrite part: %v", err)
+	}
+
+	// ETags should be different
+	if partInfo1.ETag == partInfo2.ETag {
+		t.Error("ETags should differ after overwrite")
+	}
+
+	// Size should match the second upload
+	if partInfo2.Size != int64(len(partData2)) {
+		t.Errorf("Expected size %d, got %d", len(partData2), partInfo2.Size)
+	}
+}
+
+func TestCompleteMultipartUpload(t *testing.T) {
+	fs, _ := NewLocalFS(t.TempDir())
+	fs.CreateBucket("test-bucket")
+
+	metadata := ObjectMetadata{ContentType: "text/plain"}
+	uploadID, _ := fs.InitiateMultipartUpload("test-bucket", "test-key", metadata)
+
+	// Upload multiple parts (each >= 5MB for all except last)
+	part1Data := bytes.Repeat([]byte("a"), 5*1024*1024) // 5MB
+	part2Data := bytes.Repeat([]byte("b"), 5*1024*1024) // 5MB
+	part3Data := []byte("c")                             // Small last part is OK
+
+	partInfo1, _ := fs.UploadPart("test-bucket", "test-key", uploadID, 1, bytes.NewReader(part1Data))
+	partInfo2, _ := fs.UploadPart("test-bucket", "test-key", uploadID, 2, bytes.NewReader(part2Data))
+	partInfo3, _ := fs.UploadPart("test-bucket", "test-key", uploadID, 3, bytes.NewReader(part3Data))
+
+	// Complete the upload
+	parts := []CompletedPart{
+		{PartNumber: 1, ETag: partInfo1.ETag},
+		{PartNumber: 2, ETag: partInfo2.ETag},
+		{PartNumber: 3, ETag: partInfo3.ETag},
+	}
+
+	resultMetadata, err := fs.CompleteMultipartUpload("test-bucket", "test-key", uploadID, parts)
+	if err != nil {
+		t.Fatalf("Failed to complete multipart upload: %v", err)
+	}
+
+	expectedSize := int64(len(part1Data) + len(part2Data) + len(part3Data))
+	if resultMetadata.Size != expectedSize {
+		t.Errorf("Expected size %d, got %d", expectedSize, resultMetadata.Size)
+	}
+
+	// ETag should be in multipart format (hash-partcount)
+	if !bytes.Contains([]byte(resultMetadata.ETag), []byte("-3")) {
+		t.Errorf("Expected multipart ETag with -3 suffix, got %s", resultMetadata.ETag)
+	}
+
+	// Verify object exists
+	reader, _, err := fs.GetObject("test-bucket", "test-key")
+	if err != nil {
+		t.Fatalf("Failed to get completed object: %v", err)
+	}
+	defer reader.Close()
+
+	// Verify combined content
+	combinedData, _ := io.ReadAll(reader)
+	if int64(len(combinedData)) != expectedSize {
+		t.Errorf("Combined data size mismatch: expected %d, got %d", expectedSize, len(combinedData))
+	}
+
+	// Verify upload directory was cleaned up
+	uploadPath := fs.getUploadPath("test-bucket", uploadID)
+	if _, err := os.Stat(uploadPath); !os.IsNotExist(err) {
+		t.Error("Upload directory should be removed after completion")
+	}
+}
+
+func TestCompleteMultipartUploadSinglePart(t *testing.T) {
+	fs, _ := NewLocalFS(t.TempDir())
+	fs.CreateBucket("test-bucket")
+
+	metadata := ObjectMetadata{ContentType: "text/plain"}
+	uploadID, _ := fs.InitiateMultipartUpload("test-bucket", "test-key", metadata)
+
+	// Upload single part (5MB minimum)
+	partData := bytes.Repeat([]byte("x"), 5*1024*1024)
+	partInfo, _ := fs.UploadPart("test-bucket", "test-key", uploadID, 1, bytes.NewReader(partData))
+
+	parts := []CompletedPart{
+		{PartNumber: 1, ETag: partInfo.ETag},
+	}
+
+	resultMetadata, err := fs.CompleteMultipartUpload("test-bucket", "test-key", uploadID, parts)
+	if err != nil {
+		t.Fatalf("Failed to complete single-part upload: %v", err)
+	}
+
+	// ETag should be in format hash-1
+	if !bytes.Contains([]byte(resultMetadata.ETag), []byte("-1")) {
+		t.Errorf("Expected multipart ETag with -1 suffix, got %s", resultMetadata.ETag)
+	}
+}
+
+func TestAbortMultipartUpload(t *testing.T) {
+	fs, _ := NewLocalFS(t.TempDir())
+	fs.CreateBucket("test-bucket")
+
+	metadata := ObjectMetadata{ContentType: "text/plain"}
+	uploadID, _ := fs.InitiateMultipartUpload("test-bucket", "test-key", metadata)
+
+	// Upload some parts
+	partData := []byte("test data")
+	fs.UploadPart("test-bucket", "test-key", uploadID, 1, bytes.NewReader(partData))
+
+	// Abort the upload
+	err := fs.AbortMultipartUpload("test-bucket", "test-key", uploadID)
+	if err != nil {
+		t.Fatalf("Failed to abort multipart upload: %v", err)
+	}
+
+	// Verify upload directory was removed
+	uploadPath := fs.getUploadPath("test-bucket", uploadID)
+	if _, err := os.Stat(uploadPath); !os.IsNotExist(err) {
+		t.Error("Upload directory should be removed after abort")
+	}
+}
+
+func TestAbortMultipartUploadNotFound(t *testing.T) {
+	fs, _ := NewLocalFS(t.TempDir())
+	fs.CreateBucket("test-bucket")
+
+	// Try to abort non-existent upload
+	err := fs.AbortMultipartUpload("test-bucket", "test-key", "nonexistent-upload-id")
+	if err != storageerrors.ErrNoSuchUpload {
+		t.Errorf("Expected ErrNoSuchUpload, got %v", err)
+	}
+}
+
+func TestCompleteMultipartUploadMissingPart(t *testing.T) {
+	fs, _ := NewLocalFS(t.TempDir())
+	fs.CreateBucket("test-bucket")
+
+	metadata := ObjectMetadata{ContentType: "text/plain"}
+	uploadID, _ := fs.InitiateMultipartUpload("test-bucket", "test-key", metadata)
+
+	// Upload only part 1
+	partData := bytes.Repeat([]byte("x"), 5*1024*1024)
+	partInfo1, _ := fs.UploadPart("test-bucket", "test-key", uploadID, 1, bytes.NewReader(partData))
+
+	// Try to complete with non-existent part 2
+	parts := []CompletedPart{
+		{PartNumber: 1, ETag: partInfo1.ETag},
+		{PartNumber: 2, ETag: "nonexistent-etag"},
+	}
+
+	_, err := fs.CompleteMultipartUpload("test-bucket", "test-key", uploadID, parts)
+	if err != storageerrors.ErrInvalidPart {
+		t.Errorf("Expected ErrInvalidPart, got %v", err)
+	}
+}
+
+func TestCompleteMultipartUploadInvalidETag(t *testing.T) {
+	fs, _ := NewLocalFS(t.TempDir())
+	fs.CreateBucket("test-bucket")
+
+	metadata := ObjectMetadata{ContentType: "text/plain"}
+	uploadID, _ := fs.InitiateMultipartUpload("test-bucket", "test-key", metadata)
+
+	// Upload part
+	partData := bytes.Repeat([]byte("x"), 5*1024*1024)
+	fs.UploadPart("test-bucket", "test-key", uploadID, 1, bytes.NewReader(partData))
+
+	// Try to complete with wrong ETag
+	parts := []CompletedPart{
+		{PartNumber: 1, ETag: "wrong-etag"},
+	}
+
+	_, err := fs.CompleteMultipartUpload("test-bucket", "test-key", uploadID, parts)
+	if err != storageerrors.ErrInvalidPart {
+		t.Errorf("Expected ErrInvalidPart, got %v", err)
+	}
+}
+
+func TestCompleteMultipartUploadInvalidOrder(t *testing.T) {
+	fs, _ := NewLocalFS(t.TempDir())
+	fs.CreateBucket("test-bucket")
+
+	metadata := ObjectMetadata{ContentType: "text/plain"}
+	uploadID, _ := fs.InitiateMultipartUpload("test-bucket", "test-key", metadata)
+
+	// Upload parts
+	partData := bytes.Repeat([]byte("x"), 5*1024*1024)
+	partInfo1, _ := fs.UploadPart("test-bucket", "test-key", uploadID, 1, bytes.NewReader(partData))
+	partInfo2, _ := fs.UploadPart("test-bucket", "test-key", uploadID, 2, bytes.NewReader(partData))
+
+	// Try to complete with parts in wrong order
+	parts := []CompletedPart{
+		{PartNumber: 2, ETag: partInfo2.ETag},
+		{PartNumber: 1, ETag: partInfo1.ETag}, // Out of order
+	}
+
+	_, err := fs.CompleteMultipartUpload("test-bucket", "test-key", uploadID, parts)
+	if err != storageerrors.ErrInvalidPartOrder {
+		t.Errorf("Expected ErrInvalidPartOrder, got %v", err)
+	}
+}
+
+func TestUploadPartInvalidPartNumber(t *testing.T) {
+	fs, _ := NewLocalFS(t.TempDir())
+	fs.CreateBucket("test-bucket")
+
+	metadata := ObjectMetadata{ContentType: "text/plain"}
+	uploadID, _ := fs.InitiateMultipartUpload("test-bucket", "test-key", metadata)
+
+	// Try part number 0
+	_, err := fs.UploadPart("test-bucket", "test-key", uploadID, 0, bytes.NewReader([]byte("test")))
+	if err != storageerrors.ErrInvalidArgument {
+		t.Errorf("Expected ErrInvalidArgument for part 0, got %v", err)
+	}
+
+	// Try part number 10001
+	_, err = fs.UploadPart("test-bucket", "test-key", uploadID, 10001, bytes.NewReader([]byte("test")))
+	if err != storageerrors.ErrInvalidArgument {
+		t.Errorf("Expected ErrInvalidArgument for part 10001, got %v", err)
+	}
+}
+
+func TestUploadPartNoSuchUpload(t *testing.T) {
+	fs, _ := NewLocalFS(t.TempDir())
+	fs.CreateBucket("test-bucket")
+
+	// Try to upload part to non-existent upload
+	_, err := fs.UploadPart("test-bucket", "test-key", "nonexistent-upload-id", 1, bytes.NewReader([]byte("test")))
+	if err != storageerrors.ErrNoSuchUpload {
+		t.Errorf("Expected ErrNoSuchUpload, got %v", err)
+	}
+}
+
+func TestCompleteMultipartUploadEntityTooSmall(t *testing.T) {
+	fs, _ := NewLocalFS(t.TempDir())
+	fs.CreateBucket("test-bucket")
+
+	metadata := ObjectMetadata{ContentType: "text/plain"}
+	uploadID, _ := fs.InitiateMultipartUpload("test-bucket", "test-key", metadata)
+
+	// Upload parts where the first is too small (< 5MB)
+	part1Data := []byte("small")                          // Too small
+	part2Data := bytes.Repeat([]byte("x"), 5*1024*1024) // OK size
+
+	partInfo1, _ := fs.UploadPart("test-bucket", "test-key", uploadID, 1, bytes.NewReader(part1Data))
+	partInfo2, _ := fs.UploadPart("test-bucket", "test-key", uploadID, 2, bytes.NewReader(part2Data))
+
+	parts := []CompletedPart{
+		{PartNumber: 1, ETag: partInfo1.ETag},
+		{PartNumber: 2, ETag: partInfo2.ETag},
+	}
+
+	_, err := fs.CompleteMultipartUpload("test-bucket", "test-key", uploadID, parts)
+	if err != storageerrors.ErrEntityTooSmall {
+		t.Errorf("Expected ErrEntityTooSmall, got %v", err)
+	}
+}

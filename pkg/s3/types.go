@@ -69,3 +69,32 @@ type ErrorResponse struct {
 	Resource  string   `xml:"Resource,omitempty"`
 	RequestID string   `xml:"RequestId,omitempty"`
 }
+
+// InitiateMultipartUploadResult is the XML response for InitiateMultipartUpload
+type InitiateMultipartUploadResult struct {
+	XMLName  xml.Name `xml:"http://s3.amazonaws.com/doc/2006-03-01/ InitiateMultipartUploadResult"`
+	Bucket   string   `xml:"Bucket"`
+	Key      string   `xml:"Key"`
+	UploadID string   `xml:"UploadId"`
+}
+
+// CompleteMultipartUpload is the XML request for CompleteMultipartUpload
+type CompleteMultipartUpload struct {
+	XMLName xml.Name             `xml:"CompleteMultipartUpload"`
+	Parts   []CompletedPartInput `xml:"Part"`
+}
+
+// CompletedPartInput represents a part in CompleteMultipartUpload XML request
+type CompletedPartInput struct {
+	PartNumber int    `xml:"PartNumber"`
+	ETag       string `xml:"ETag"`
+}
+
+// CompleteMultipartUploadResult is the XML response for CompleteMultipartUpload
+type CompleteMultipartUploadResult struct {
+	XMLName  xml.Name `xml:"http://s3.amazonaws.com/doc/2006-03-01/ CompleteMultipartUploadResult"`
+	Location string   `xml:"Location"`
+	Bucket   string   `xml:"Bucket"`
+	Key      string   `xml:"Key"`
+	ETag     string   `xml:"ETag"`
+}

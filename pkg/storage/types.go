@@ -54,6 +54,30 @@ type ObjectInfo struct {
 	Metadata ObjectMetadata
 }
 
+// MultipartUploadSession holds information about a multipart upload session
+type MultipartUploadSession struct {
+	UploadID      string         `json:"upload_id"`
+	Bucket        string         `json:"bucket"`
+	Key           string         `json:"key"`
+	InitiatedTime time.Time      `json:"initiated_time"`
+	Metadata      ObjectMetadata `json:"metadata"`
+}
+
+// PartInfo holds information about an uploaded part
+type PartInfo struct {
+	PartNumber   int        `json:"part_number"`
+	ETag         string     `json:"etag"`
+	Size         int64      `json:"size"`
+	LastModified time.Time  `json:"last_modified"`
+	Checksums    *Checksums `json:"checksums,omitempty"`
+}
+
+// CompletedPart represents a part in CompleteMultipartUpload request
+type CompletedPart struct {
+	PartNumber int    `json:"part_number"`
+	ETag       string `json:"etag"`
+}
+
 // Storage defines the interface for object storage operations
 type Storage interface {
 	// Bucket operations
@@ -68,4 +92,10 @@ type Storage interface {
 	HeadObject(bucket, key string) (*ObjectMetadata, error)
 	DeleteObject(bucket, key string) error
 	ListObjects(bucket, prefix string) ([]ObjectInfo, error)
+
+	// Multipart upload operations
+	InitiateMultipartUpload(bucket, key string, metadata ObjectMetadata) (uploadID string, err error)
+	UploadPart(bucket, key, uploadID string, partNumber int, data io.Reader) (*PartInfo, error)
+	CompleteMultipartUpload(bucket, key, uploadID string, parts []CompletedPart) (*ObjectMetadata, error)
+	AbortMultipartUpload(bucket, key, uploadID string) error
 }

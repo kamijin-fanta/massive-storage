@@ -1,6 +1,9 @@
 package storage
 
 import (
+	"crypto/md5"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -554,4 +557,364 @@ func (fs *LocalFS) ListObjects(bucket, prefix string) ([]ObjectInfo, error) {
 	}
 
 	return objects, nil
+}
+
+// Multipart upload helper functions
+
+// generateUploadID generates a secure random upload ID
+func generateUploadID() (string, error) {
+	// Generate 16 random bytes (128 bits)
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("failed to generate upload ID: %w", err)
+	}
+	// Format as UUID v4
+	return fmt.Sprintf("%x-%x-%x-%x-%x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+}
+
+// validateUploadID validates an upload ID format
+func validateUploadID(uploadID string) error {
+	if uploadID == "" {
+		return storageerrors.ErrInvalidArgument
+	}
+	// Allow only alphanumeric characters, hyphens, and tildes
+	for _, r := range uploadID {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') || r == '-' || r == '~') {
+			return storageerrors.ErrInvalidArgument
+		}
+	}
+	return nil
+}
+
+// getUploadPath returns the filesystem path for a multipart upload session
+func (fs *LocalFS) getUploadPath(bucket, uploadID string) string {
+	return filepath.Join(fs.getBucketPath(bucket), ".uploads", uploadID)
+}
+
+// getUploadSessionPath returns the path to session.json
+func (fs *LocalFS) getUploadSessionPath(bucket, uploadID string) string {
+	return filepath.Join(fs.getUploadPath(bucket, uploadID), "session.json")
+}
+
+// getPartPath returns the filesystem path for a part
+func (fs *LocalFS) getPartPath(bucket, uploadID string, partNumber int) string {
+	return filepath.Join(fs.getUploadPath(bucket, uploadID), "parts", fmt.Sprintf("part-%05d", partNumber))
+}
+
+// getPartMetadataPath returns the path to part metadata
+func (fs *LocalFS) getPartMetadataPath(bucket, uploadID string, partNumber int) string {
+	return fs.getPartPath(bucket, uploadID, partNumber) + ".metadata.json"
+}
+
+// calculateMultipartETag calculates the ETag for a multipart upload
+func calculateMultipartETag(parts []PartInfo) string {
+	h := md5.New()
+	for _, part := range parts {
+		// Decode hex ETag to binary
+		etag, _ := hex.DecodeString(part.ETag)
+		h.Write(etag)
+	}
+	hash := hex.EncodeToString(h.Sum(nil))
+	return fmt.Sprintf("%s-%d", hash, len(parts))
+}
+
+// InitiateMultipartUpload starts a new multipart upload session
+func (fs *LocalFS) InitiateMultipartUpload(bucket, key string, metadata ObjectMetadata) (string, error) {
+	if err := validateBucketName(bucket); err != nil {
+		return "", err
+	}
+	if err := validateObjectKey(key); err != nil {
+		return "", err
+	}
+
+	// Check if bucket exists
+	exists, err := fs.BucketExists(bucket)
+	if err != nil {
+		return "", err
+	}
+	if !exists {
+		return "", storageerrors.ErrBucketNotFound
+	}
+
+	// Generate upload ID
+	uploadID, err := generateUploadID()
+	if err != nil {
+		return "", err
+	}
+
+	// Create upload directory structure
+	uploadPath := fs.getUploadPath(bucket, uploadID)
+	partsPath := filepath.Join(uploadPath, "parts")
+	if err := os.MkdirAll(partsPath, 0700); err != nil {
+		return "", fmt.Errorf("failed to create upload directory: %w", err)
+	}
+
+	// Create session metadata
+	session := MultipartUploadSession{
+		UploadID:      uploadID,
+		Bucket:        bucket,
+		Key:           key,
+		InitiatedTime: time.Now().UTC(),
+		Metadata:      metadata,
+	}
+
+	// Save session metadata
+	sessionPath := fs.getUploadSessionPath(bucket, uploadID)
+	data, err := json.Marshal(session)
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal session: %w", err)
+	}
+
+	if err := os.WriteFile(sessionPath, data, 0644); err != nil {
+		return "", fmt.Errorf("failed to write session: %w", err)
+	}
+
+	return uploadID, nil
+}
+
+// UploadPart uploads a part for a multipart upload
+func (fs *LocalFS) UploadPart(bucket, key, uploadID string, partNumber int, data io.Reader) (*PartInfo, error) {
+	if err := validateBucketName(bucket); err != nil {
+		return nil, err
+	}
+	if err := validateObjectKey(key); err != nil {
+		return nil, err
+	}
+	if err := validateUploadID(uploadID); err != nil {
+		return nil, err
+	}
+
+	// Validate part number (1-10000)
+	if partNumber < 1 || partNumber > 10000 {
+		return nil, storageerrors.ErrInvalidArgument
+	}
+
+	// Verify session exists
+	sessionPath := fs.getUploadSessionPath(bucket, uploadID)
+	if _, err := os.Stat(sessionPath); os.IsNotExist(err) {
+		return nil, storageerrors.ErrNoSuchUpload
+	}
+
+	// Create part file
+	partPath := fs.getPartPath(bucket, uploadID, partNumber)
+	if err := os.MkdirAll(filepath.Dir(partPath), 0700); err != nil {
+		return nil, fmt.Errorf("failed to create part directory: %w", err)
+	}
+
+	// Create temporary file
+	tempFile, err := os.CreateTemp(filepath.Dir(partPath), ".tmp-part-")
+	if err != nil {
+		return nil, fmt.Errorf("failed to create temp file: %w", err)
+	}
+	tempPath := tempFile.Name()
+	defer os.Remove(tempPath)
+
+	// Calculate checksums while writing
+	checksumCalc := checksum.NewCalculator("MD5", "CRC64NVME")
+	multiWriter := io.MultiWriter(tempFile, checksumCalc)
+
+	written, err := io.Copy(multiWriter, data)
+	if err != nil {
+		tempFile.Close()
+		return nil, fmt.Errorf("failed to write part: %w", err)
+	}
+
+	if err := tempFile.Close(); err != nil {
+		return nil, fmt.Errorf("failed to close temp file: %w", err)
+	}
+
+	// Create part info
+	partInfo := PartInfo{
+		PartNumber:   partNumber,
+		ETag:         checksumCalc.MD5Hex(),
+		Size:         written,
+		LastModified: time.Now().UTC(),
+		Checksums: &Checksums{
+			MD5:       checksumCalc.MD5Hex(),
+			CRC64NVME: checksumCalc.CRC64NVMEBase64(),
+		},
+	}
+
+	// Save part metadata
+	metadataPath := fs.getPartMetadataPath(bucket, uploadID, partNumber)
+	metadataData, err := json.Marshal(partInfo)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal part metadata: %w", err)
+	}
+
+	if err := os.WriteFile(metadataPath, metadataData, 0644); err != nil {
+		return nil, fmt.Errorf("failed to write part metadata: %w", err)
+	}
+
+	// Move temp file to final location
+	if err := os.Rename(tempPath, partPath); err != nil {
+		return nil, fmt.Errorf("failed to move part: %w", err)
+	}
+
+	return &partInfo, nil
+}
+
+// CompleteMultipartUpload completes a multipart upload
+func (fs *LocalFS) CompleteMultipartUpload(bucket, key, uploadID string, parts []CompletedPart) (*ObjectMetadata, error) {
+	if err := validateBucketName(bucket); err != nil {
+		return nil, err
+	}
+	if err := validateObjectKey(key); err != nil {
+		return nil, err
+	}
+	if err := validateUploadID(uploadID); err != nil {
+		return nil, err
+	}
+
+	// Load session
+	sessionPath := fs.getUploadSessionPath(bucket, uploadID)
+	sessionData, err := os.ReadFile(sessionPath)
+	if os.IsNotExist(err) {
+		return nil, storageerrors.ErrNoSuchUpload
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to read session: %w", err)
+	}
+
+	var session MultipartUploadSession
+	if err := json.Unmarshal(sessionData, &session); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal session: %w", err)
+	}
+
+	// Validate parts are in order
+	for i := 0; i < len(parts)-1; i++ {
+		if parts[i].PartNumber >= parts[i+1].PartNumber {
+			return nil, storageerrors.ErrInvalidPartOrder
+		}
+	}
+
+	// Load and verify all parts
+	var partInfos []PartInfo
+	var totalSize int64
+	for _, part := range parts {
+		// Load part metadata
+		metadataPath := fs.getPartMetadataPath(bucket, uploadID, part.PartNumber)
+		metadataData, err := os.ReadFile(metadataPath)
+		if os.IsNotExist(err) {
+			return nil, storageerrors.ErrInvalidPart
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to read part metadata: %w", err)
+		}
+
+		var partInfo PartInfo
+		if err := json.Unmarshal(metadataData, &partInfo); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal part metadata: %w", err)
+		}
+
+		// Verify ETag matches
+		if partInfo.ETag != part.ETag {
+			return nil, storageerrors.ErrInvalidPart
+		}
+
+		// Verify part file exists
+		partPath := fs.getPartPath(bucket, uploadID, part.PartNumber)
+		if _, err := os.Stat(partPath); os.IsNotExist(err) {
+			return nil, storageerrors.ErrInvalidPart
+		}
+
+		partInfos = append(partInfos, partInfo)
+		totalSize += partInfo.Size
+	}
+
+	// Validate part sizes (all except last must be >= 5MB)
+	for i := 0; i < len(partInfos)-1; i++ {
+		if partInfos[i].Size < 5*1024*1024 {
+			return nil, storageerrors.ErrEntityTooSmall
+		}
+	}
+
+	// Create final object
+	objectPath := fs.getObjectPath(bucket, key)
+	if err := os.MkdirAll(filepath.Dir(objectPath), 0700); err != nil {
+		return nil, fmt.Errorf("failed to create object directory: %w", err)
+	}
+
+	// Create temporary file for final object
+	tempFile, err := os.CreateTemp(filepath.Dir(objectPath), ".tmp-")
+	if err != nil {
+		return nil, fmt.Errorf("failed to create temp file: %w", err)
+	}
+	tempPath := tempFile.Name()
+	defer os.Remove(tempPath)
+
+	// Combine parts
+	for _, part := range parts {
+		partPath := fs.getPartPath(bucket, uploadID, part.PartNumber)
+		partFile, err := os.Open(partPath)
+		if err != nil {
+			tempFile.Close()
+			return nil, fmt.Errorf("failed to open part: %w", err)
+		}
+
+		if _, err := io.Copy(tempFile, partFile); err != nil {
+			partFile.Close()
+			tempFile.Close()
+			return nil, fmt.Errorf("failed to copy part: %w", err)
+		}
+		partFile.Close()
+	}
+
+	if err := tempFile.Close(); err != nil {
+		return nil, fmt.Errorf("failed to close temp file: %w", err)
+	}
+
+	// Calculate multipart ETag
+	multipartETag := calculateMultipartETag(partInfos)
+
+	// Create object metadata
+	metadata := session.Metadata
+	metadata.ETag = multipartETag
+	metadata.Size = totalSize
+	metadata.LastModified = time.Now().UTC()
+
+	// Save object metadata
+	if err := fs.saveMetadata(bucket, key, metadata); err != nil {
+		return nil, err
+	}
+
+	// Move temp file to final location
+	if err := os.Rename(tempPath, objectPath); err != nil {
+		return nil, fmt.Errorf("failed to move object: %w", err)
+	}
+
+	// Clean up multipart upload
+	uploadPath := fs.getUploadPath(bucket, uploadID)
+	os.RemoveAll(uploadPath)
+
+	return &metadata, nil
+}
+
+// AbortMultipartUpload aborts a multipart upload
+func (fs *LocalFS) AbortMultipartUpload(bucket, key, uploadID string) error {
+	if err := validateBucketName(bucket); err != nil {
+		return err
+	}
+	if err := validateObjectKey(key); err != nil {
+		return err
+	}
+	if err := validateUploadID(uploadID); err != nil {
+		return err
+	}
+
+	// Check if session exists
+	sessionPath := fs.getUploadSessionPath(bucket, uploadID)
+	if _, err := os.Stat(sessionPath); os.IsNotExist(err) {
+		return storageerrors.ErrNoSuchUpload
+	}
+
+	// Remove upload directory
+	uploadPath := fs.getUploadPath(bucket, uploadID)
+	if err := os.RemoveAll(uploadPath); err != nil {
+		return fmt.Errorf("failed to remove upload: %w", err)
+	}
+
+	return nil
 }

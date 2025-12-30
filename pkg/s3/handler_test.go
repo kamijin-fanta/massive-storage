@@ -463,3 +463,542 @@ func TestBucketNotEmptyError(t *testing.T) {
 		t.Errorf("Expected error code BucketNotEmpty, got %s", errResp.Code)
 	}
 }
+
+// Multipart Upload Handler Tests
+
+func TestInitiateMultipartUploadHandler(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	handler.storage.CreateBucket("test-bucket")
+
+	req := httptest.NewRequest(http.MethodPost, "/test-bucket/test-key?uploads", nil)
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("x-amz-meta-custom", "value")
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("Expected status 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var result InitiateMultipartUploadResult
+	if err := xml.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatalf("Failed to parse response: %v", err)
+	}
+
+	if result.Bucket != "test-bucket" {
+		t.Errorf("Expected bucket test-bucket, got %s", result.Bucket)
+	}
+
+	if result.Key != "test-key" {
+		t.Errorf("Expected key test-key, got %s", result.Key)
+	}
+
+	if result.UploadID == "" {
+		t.Error("Upload ID should not be empty")
+	}
+}
+
+func TestUploadPartHandler(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	handler.storage.CreateBucket("test-bucket")
+
+	// Initiate upload first
+	metadata := storage.ObjectMetadata{ContentType: "application/octet-stream"}
+	uploadID, _ := handler.storage.InitiateMultipartUpload("test-bucket", "test-key", metadata)
+
+	// Upload part
+	partData := []byte("This is test part data for upload")
+	req := httptest.NewRequest(http.MethodPut, "/test-bucket/test-key?uploadId="+uploadID+"&partNumber=1", bytes.NewReader(partData))
+	req.Header.Set("Content-Length", string(rune(len(partData))))
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("Expected status 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	etag := w.Header().Get("ETag")
+	if etag == "" {
+		t.Error("ETag header should be present")
+	}
+
+	checksum := w.Header().Get("x-amz-checksum-crc64nvme")
+	if checksum == "" {
+		t.Error("Checksum header should be present")
+	}
+}
+
+func TestUploadPartHandlerWithChecksum(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	handler.storage.CreateBucket("test-bucket")
+
+	metadata := storage.ObjectMetadata{ContentType: "application/octet-stream"}
+	uploadID, _ := handler.storage.InitiateMultipartUpload("test-bucket", "test-key", metadata)
+
+	// Calculate expected checksum
+	partData := []byte("Test data with checksum verification")
+
+	// First upload to get the correct checksum
+	req1 := httptest.NewRequest(http.MethodPut, "/test-bucket/test-key?uploadId="+uploadID+"&partNumber=1", bytes.NewReader(partData))
+	w1 := httptest.NewRecorder()
+	handler.ServeHTTP(w1, req1)
+	expectedChecksum := w1.Header().Get("x-amz-checksum-crc64nvme")
+
+	// Now upload part 2 with the checksum
+	req := httptest.NewRequest(http.MethodPut, "/test-bucket/test-key?uploadId="+uploadID+"&partNumber=2", bytes.NewReader(partData))
+	req.Header.Set("x-amz-checksum-crc64nvme", expectedChecksum)
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("Expected status 200 with valid checksum, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestUploadPartHandlerChecksumMismatch(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	handler.storage.CreateBucket("test-bucket")
+
+	metadata := storage.ObjectMetadata{ContentType: "application/octet-stream"}
+	uploadID, _ := handler.storage.InitiateMultipartUpload("test-bucket", "test-key", metadata)
+
+	// Upload with wrong checksum
+	partData := []byte("Test data")
+	req := httptest.NewRequest(http.MethodPut, "/test-bucket/test-key?uploadId="+uploadID+"&partNumber=1", bytes.NewReader(partData))
+	req.Header.Set("x-amz-checksum-crc64nvme", "invalid-checksum-value")
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("Expected status 400 for checksum mismatch, got %d", w.Code)
+	}
+
+	var errResp ErrorResponse
+	xml.Unmarshal(w.Body.Bytes(), &errResp)
+	if errResp.Code != "InvalidDigest" {
+		t.Errorf("Expected InvalidDigest error, got %s", errResp.Code)
+	}
+}
+
+func TestCompleteMultipartUploadHandler(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	handler.storage.CreateBucket("test-bucket")
+
+	// Initiate upload
+	metadata := storage.ObjectMetadata{ContentType: "text/plain"}
+	uploadID, _ := handler.storage.InitiateMultipartUpload("test-bucket", "test-key", metadata)
+
+	// Upload parts (>= 5MB each except last)
+	part1Data := bytes.Repeat([]byte("a"), 5*1024*1024)
+	part2Data := []byte("b")
+
+	partInfo1, _ := handler.storage.UploadPart("test-bucket", "test-key", uploadID, 1, bytes.NewReader(part1Data))
+	partInfo2, _ := handler.storage.UploadPart("test-bucket", "test-key", uploadID, 2, bytes.NewReader(part2Data))
+
+	// Complete the upload
+	completeReq := CompleteMultipartUpload{
+		Parts: []CompletedPartInput{
+			{PartNumber: 1, ETag: partInfo1.ETag},
+			{PartNumber: 2, ETag: partInfo2.ETag},
+		},
+	}
+
+	body, _ := xml.Marshal(completeReq)
+	req := httptest.NewRequest(http.MethodPost, "/test-bucket/test-key?uploadId="+uploadID, bytes.NewReader(body))
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("Expected status 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var result CompleteMultipartUploadResult
+	if err := xml.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatalf("Failed to parse response: %v", err)
+	}
+
+	if result.Bucket != "test-bucket" {
+		t.Errorf("Expected bucket test-bucket, got %s", result.Bucket)
+	}
+
+	if result.Key != "test-key" {
+		t.Errorf("Expected key test-key, got %s", result.Key)
+	}
+
+	// ETag should be quoted multipart format
+	if !strings.Contains(result.ETag, "-2") {
+		t.Errorf("Expected multipart ETag with -2, got %s", result.ETag)
+	}
+
+	// Verify object can be retrieved
+	getReq := httptest.NewRequest(http.MethodGet, "/test-bucket/test-key", nil)
+	getW := httptest.NewRecorder()
+	handler.ServeHTTP(getW, getReq)
+
+	if getW.Code != http.StatusOK {
+		t.Error("Should be able to retrieve completed multipart object")
+	}
+}
+
+func TestAbortMultipartUploadHandler(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	handler.storage.CreateBucket("test-bucket")
+
+	// Initiate upload
+	metadata := storage.ObjectMetadata{ContentType: "text/plain"}
+	uploadID, _ := handler.storage.InitiateMultipartUpload("test-bucket", "test-key", metadata)
+
+	// Upload a part
+	partData := []byte("test data")
+	handler.storage.UploadPart("test-bucket", "test-key", uploadID, 1, bytes.NewReader(partData))
+
+	// Abort the upload
+	req := httptest.NewRequest(http.MethodDelete, "/test-bucket/test-key?uploadId="+uploadID, nil)
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusNoContent {
+		t.Errorf("Expected status 204, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Verify upload is gone (try to upload part to it)
+	req2 := httptest.NewRequest(http.MethodPut, "/test-bucket/test-key?uploadId="+uploadID+"&partNumber=2", bytes.NewReader(partData))
+	w2 := httptest.NewRecorder()
+	handler.ServeHTTP(w2, req2)
+
+	if w2.Code != http.StatusNotFound {
+		t.Error("Upload should no longer exist after abort")
+	}
+}
+
+func TestMultipartUploadInvalidPartNumber(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	handler.storage.CreateBucket("test-bucket")
+
+	metadata := storage.ObjectMetadata{ContentType: "text/plain"}
+	uploadID, _ := handler.storage.InitiateMultipartUpload("test-bucket", "test-key", metadata)
+
+	// Try invalid part number
+	partData := []byte("test")
+	req := httptest.NewRequest(http.MethodPut, "/test-bucket/test-key?uploadId="+uploadID+"&partNumber=0", bytes.NewReader(partData))
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("Expected status 400 for invalid part number, got %d", w.Code)
+	}
+}
+
+func TestMultipartUploadNoSuchUpload(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	handler.storage.CreateBucket("test-bucket")
+
+	// Try to upload part to non-existent upload
+	partData := []byte("test")
+	req := httptest.NewRequest(http.MethodPut, "/test-bucket/test-key?uploadId=nonexistent&partNumber=1", bytes.NewReader(partData))
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusNotFound {
+		t.Errorf("Expected status 404 for non-existent upload, got %d", w.Code)
+	}
+
+	var errResp ErrorResponse
+	xml.Unmarshal(w.Body.Bytes(), &errResp)
+	if errResp.Code != "NoSuchUpload" {
+		t.Errorf("Expected NoSuchUpload error, got %s", errResp.Code)
+	}
+}
+
+func TestCompleteMultipartUploadInvalidParts(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	handler.storage.CreateBucket("test-bucket")
+
+	metadata := storage.ObjectMetadata{ContentType: "text/plain"}
+	uploadID, _ := handler.storage.InitiateMultipartUpload("test-bucket", "test-key", metadata)
+
+	// Upload one part
+	partData := bytes.Repeat([]byte("x"), 5*1024*1024)
+	partInfo, _ := handler.storage.UploadPart("test-bucket", "test-key", uploadID, 1, bytes.NewReader(partData))
+
+	// Try to complete with wrong ETag
+	completeReq := CompleteMultipartUpload{
+		Parts: []CompletedPartInput{
+			{PartNumber: 1, ETag: "wrong-etag"},
+		},
+	}
+
+	body, _ := xml.Marshal(completeReq)
+	req := httptest.NewRequest(http.MethodPost, "/test-bucket/test-key?uploadId="+uploadID, bytes.NewReader(body))
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("Expected status 400 for invalid ETag, got %d", w.Code)
+	}
+
+	var errResp ErrorResponse
+	xml.Unmarshal(w.Body.Bytes(), &errResp)
+	if errResp.Code != "InvalidPart" {
+		t.Errorf("Expected InvalidPart error, got %s", errResp.Code)
+	}
+
+	// Also test with correct ETag but quoted
+	completeReq2 := CompleteMultipartUpload{
+		Parts: []CompletedPartInput{
+			{PartNumber: 1, ETag: `"` + partInfo.ETag + `"`},
+		},
+	}
+
+	body2, _ := xml.Marshal(completeReq2)
+	req2 := httptest.NewRequest(http.MethodPost, "/test-bucket/test-key?uploadId="+uploadID, bytes.NewReader(body2))
+	w2 := httptest.NewRecorder()
+
+	handler.ServeHTTP(w2, req2)
+
+	if w2.Code != http.StatusOK {
+		t.Errorf("Expected status 200 with quoted ETag, got %d", w2.Code)
+	}
+}
+
+// AWS Chunked Encoding Tests
+
+func TestPutObjectWithAwsChunked(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	handler.storage.CreateBucket("test-bucket")
+
+	// Create aws-chunked encoded request
+	// Format: <size-hex>;chunk-signature=<sig>\r\n<data>\r\n ... 0;chunk-signature=<sig>\r\n\r\n
+	chunkedBody := "5;chunk-signature=abc\r\n" +
+		"Hello\r\n" +
+		"6;chunk-signature=def\r\n" +
+		" World\r\n" +
+		"0;chunk-signature=final\r\n" +
+		"\r\n"
+
+	req := httptest.NewRequest(http.MethodPut, "/test-bucket/test-key", strings.NewReader(chunkedBody))
+	req.Header.Set("Content-Encoding", "aws-chunked")
+	req.Header.Set("x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
+	req.Header.Set("x-amz-decoded-content-length", "11")
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("Expected status 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Verify object was created correctly
+	getReq := httptest.NewRequest(http.MethodGet, "/test-bucket/test-key", nil)
+	getW := httptest.NewRecorder()
+	handler.ServeHTTP(getW, getReq)
+
+	if getW.Code != http.StatusOK {
+		t.Error("Object should exist after aws-chunked upload")
+	}
+
+	if getW.Body.String() != "Hello World" {
+		t.Errorf("Expected 'Hello World', got %q", getW.Body.String())
+	}
+}
+
+func TestPutObjectWithAwsChunkedAndTrailers(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	handler.storage.CreateBucket("test-bucket")
+
+	// Create aws-chunked request with trailer checksum
+	chunkedBody := "5;chunk-signature=abc\r\n" +
+		"Hello\r\n" +
+		"0;chunk-signature=final\r\n" +
+		"x-amz-checksum-crc64nvme:AAAAAAAAAAA=\r\n" +
+		"\r\n"
+
+	req := httptest.NewRequest(http.MethodPut, "/test-bucket/test-key-trailers", strings.NewReader(chunkedBody))
+	req.Header.Set("Content-Encoding", "aws-chunked")
+	req.Header.Set("x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER")
+	req.Header.Set("x-amz-decoded-content-length", "5")
+	req.Header.Set("x-amz-trailer", "x-amz-checksum-crc64nvme")
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("Expected status 200, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestPutObjectAwsChunkedInvalidHeader(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	handler.storage.CreateBucket("test-bucket")
+
+	// aws-chunked without proper x-amz-content-sha256 header
+	chunkedBody := "5;chunk-signature=abc\r\n" +
+		"Hello\r\n" +
+		"0;chunk-signature=final\r\n" +
+		"\r\n"
+
+	req := httptest.NewRequest(http.MethodPut, "/test-bucket/test-key", strings.NewReader(chunkedBody))
+	req.Header.Set("Content-Encoding", "aws-chunked")
+	req.Header.Set("x-amz-content-sha256", "UNSIGNED-PAYLOAD") // Wrong value
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("Expected status 400 for invalid header, got %d", w.Code)
+	}
+
+	var errResp ErrorResponse
+	xml.Unmarshal(w.Body.Bytes(), &errResp)
+	if errResp.Code != "InvalidRequest" {
+		t.Errorf("Expected InvalidRequest error, got %s", errResp.Code)
+	}
+}
+
+func TestUploadPartWithAwsChunked(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	handler.storage.CreateBucket("test-bucket")
+
+	// Initiate multipart upload
+	metadata := storage.ObjectMetadata{ContentType: "text/plain"}
+	uploadID, _ := handler.storage.InitiateMultipartUpload("test-bucket", "test-key", metadata)
+
+	// Upload part with aws-chunked encoding
+	// Create a part that's >= 5MB
+	partData := bytes.Repeat([]byte("x"), 5*1024*1024)
+
+	// Create chunked encoding: 500000 hex = 5242880 bytes
+	var chunkedBody bytes.Buffer
+	chunkedBody.WriteString("500000;chunk-signature=abc\r\n")
+	chunkedBody.Write(partData)
+	chunkedBody.WriteString("\r\n0;chunk-signature=final\r\n\r\n")
+
+	req := httptest.NewRequest(http.MethodPut,
+		"/test-bucket/test-key?uploadId="+uploadID+"&partNumber=1",
+		&chunkedBody)
+	req.Header.Set("Content-Encoding", "aws-chunked")
+	req.Header.Set("x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
+	req.Header.Set("x-amz-decoded-content-length", "5242880")
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("Expected status 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Verify ETag header is present
+	if w.Header().Get("ETag") == "" {
+		t.Error("ETag header should be present")
+	}
+}
+
+func TestPutObjectAwsChunkedLargeData(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	handler.storage.CreateBucket("test-bucket")
+
+	// Create a 64KB chunk
+	chunkSize := 65536
+	chunkData := bytes.Repeat([]byte("a"), chunkSize)
+
+	var chunkedBody bytes.Buffer
+	chunkedBody.WriteString("10000;chunk-signature=abc\r\n") // 65536 in hex
+	chunkedBody.Write(chunkData)
+	chunkedBody.WriteString("\r\n0;chunk-signature=final\r\n\r\n")
+
+	req := httptest.NewRequest(http.MethodPut, "/test-bucket/large-key", &chunkedBody)
+	req.Header.Set("Content-Encoding", "aws-chunked")
+	req.Header.Set("x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
+	req.Header.Set("x-amz-decoded-content-length", "65536")
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("Expected status 200 for large chunk, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Verify data
+	getReq := httptest.NewRequest(http.MethodGet, "/test-bucket/large-key", nil)
+	getW := httptest.NewRecorder()
+	handler.ServeHTTP(getW, getReq)
+
+	if getW.Body.Len() != chunkSize {
+		t.Errorf("Expected %d bytes, got %d", chunkSize, getW.Body.Len())
+	}
+}
+
+func TestPutObjectAwsChunkedMultipleChunks(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	handler.storage.CreateBucket("test-bucket")
+
+	// Multiple chunks
+	chunkedBody := "3;chunk-signature=sig1\r\n" +
+		"abc\r\n" +
+		"3;chunk-signature=sig2\r\n" +
+		"def\r\n" +
+		"3;chunk-signature=sig3\r\n" +
+		"ghi\r\n" +
+		"0;chunk-signature=final\r\n" +
+		"\r\n"
+
+	req := httptest.NewRequest(http.MethodPut, "/test-bucket/multi-chunk", strings.NewReader(chunkedBody))
+	req.Header.Set("Content-Encoding", "aws-chunked")
+	req.Header.Set("x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
+	req.Header.Set("x-amz-decoded-content-length", "9")
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("Expected status 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Verify combined data
+	getReq := httptest.NewRequest(http.MethodGet, "/test-bucket/multi-chunk", nil)
+	getW := httptest.NewRecorder()
+	handler.ServeHTTP(getW, getReq)
+
+	if getW.Body.String() != "abcdefghi" {
+		t.Errorf("Expected 'abcdefghi', got %q", getW.Body.String())
+	}
+}
