@@ -50,6 +50,32 @@ func (fs *LocalFS) getMetadataPath(bucket, key string) string {
 	return fs.getObjectPath(bucket, key) + metadataSuffix
 }
 
+// isDirEmpty checks if a directory is empty recursively
+func isDirEmpty(path string) (bool, error) {
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return false, err
+	}
+
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			// Found a file
+			return false, nil
+		}
+		// Recursively check subdirectories
+		subDirPath := filepath.Join(path, entry.Name())
+		isEmpty, err := isDirEmpty(subDirPath)
+		if err != nil {
+			return false, err
+		}
+		if !isEmpty {
+			return false, nil
+		}
+	}
+
+	return true, nil
+}
+
 // validateBucketName validates a bucket name
 func validateBucketName(bucket string) error {
 	if bucket == "" {
@@ -111,17 +137,38 @@ func (fs *LocalFS) DeleteBucket(bucket string) error {
 		return storageerrors.ErrBucketNotFound
 	}
 
-	// Check if bucket is empty
+	// Check if bucket is empty (contains actual objects, not just empty directories)
 	entries, err := os.ReadDir(bucketPath)
 	if err != nil {
 		return fmt.Errorf("failed to read bucket directory: %w", err)
 	}
-	if len(entries) > 0 {
+
+	// Check if there are any non-directory entries or non-empty directories
+	hasContent := false
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			// Found a file, bucket is not empty
+			hasContent = true
+			break
+		}
+		// For directories, check if they contain anything recursively
+		dirPath := filepath.Join(bucketPath, entry.Name())
+		isEmpty, err := isDirEmpty(dirPath)
+		if err != nil {
+			return fmt.Errorf("failed to check directory: %w", err)
+		}
+		if !isEmpty {
+			hasContent = true
+			break
+		}
+	}
+
+	if hasContent {
 		return storageerrors.ErrBucketNotEmpty
 	}
 
-	// Delete bucket directory
-	if err := os.Remove(bucketPath); err != nil {
+	// Delete bucket directory (use RemoveAll to remove empty subdirectories too)
+	if err := os.RemoveAll(bucketPath); err != nil {
 		return fmt.Errorf("failed to delete bucket: %w", err)
 	}
 
@@ -355,7 +402,33 @@ func (fs *LocalFS) DeleteObject(bucket, key string) error {
 		return fmt.Errorf("failed to delete metadata: %w", err)
 	}
 
+	// Clean up empty parent directories
+	fs.cleanupEmptyDirs(bucket, key)
+
 	return nil
+}
+
+// cleanupEmptyDirs removes empty parent directories after deleting an object
+func (fs *LocalFS) cleanupEmptyDirs(bucket, key string) {
+	// Get the parent directory of the object
+	objectPath := fs.getObjectPath(bucket, key)
+	dir := filepath.Dir(objectPath)
+	bucketPath := fs.getBucketPath(bucket)
+
+	// Walk up the directory tree and remove empty directories
+	for dir != bucketPath && strings.HasPrefix(dir, bucketPath) {
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) > 0 {
+			// Directory is not empty or error occurred, stop
+			break
+		}
+		// Directory is empty, remove it
+		if err := os.Remove(dir); err != nil {
+			break
+		}
+		// Move to parent directory
+		dir = filepath.Dir(dir)
+	}
 }
 
 // ListObjects lists objects in a bucket with a given prefix
