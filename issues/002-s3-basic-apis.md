@@ -14,16 +14,16 @@
 - `Content-Type` と `ETag` をレスポンスヘッダに反映する。
 
 ## 受け入れ条件
-- [ ] 対象の9 APIがローカルFSストレージ層を通じて動作する。
-- [ ] Path Style以外のアクセスは未対応であることが明確に扱われる。
-- [ ] 代表的なエラー（NoSuchBucket, NoSuchKey, BucketNotEmpty 等）がS3互換のXMLで返る。
+- [x] 対象の9 APIがローカルFSストレージ層を通じて動作する。
+- [x] Path Style以外のアクセスは未対応であることが明確に扱われる。
+- [x] 代表的なエラー（NoSuchBucket, NoSuchKey, BucketNotEmpty 等）がS3互換のXMLで返る。
 
 ## テスト
-- [ ] API単体のハンドラテストを追加する（必要に応じて）。
+- [x] API単体のハンドラテストを追加する（必要に応じて）。
 - [ ] 統合テストは `issues/003` のシナリオで実施する。
 
 ## 補足
 この段階では認証なしで動かす（署名検証は後続タスクで実装）。
 
 ## ステータス
-Status: TODO
+Status: DONE

@@ -1,0 +1,381 @@
+package s3
+
+import (
+	"encoding/xml"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/kamijin-fanta/massive-storage/pkg/storage"
+)
+
+// Handler implements S3-compatible HTTP API handlers
+type Handler struct {
+	storage storage.Storage
+}
+
+// NewHandler creates a new S3 API handler
+func NewHandler(store storage.Storage) *Handler {
+	return &Handler{
+		storage: store,
+	}
+}
+
+// ServeHTTP routes incoming requests to the appropriate handler
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Parse path: /{bucket}/{key...}
+	path := strings.TrimPrefix(r.URL.Path, "/")
+	parts := strings.SplitN(path, "/", 2)
+
+	// Root path - ListBuckets
+	if path == "" {
+		if r.Method == http.MethodGet {
+			h.handleListBuckets(w, r)
+			return
+		}
+		WriteErrorResponse(w, ErrCodeInvalidArgument, "/")
+		return
+	}
+
+	bucket := parts[0]
+	var key string
+	if len(parts) > 1 {
+		key = parts[1]
+	}
+
+	// Bucket-level operations
+	if key == "" {
+		h.handleBucketOperation(w, r, bucket)
+		return
+	}
+
+	// Object-level operations
+	h.handleObjectOperation(w, r, bucket, key)
+}
+
+// handleListBuckets handles GET / (ListBuckets)
+func (h *Handler) handleListBuckets(w http.ResponseWriter, r *http.Request) {
+	buckets, err := h.storage.ListBuckets()
+	if err != nil {
+		WriteErrorResponse(w, ErrCodeInternalError, "/")
+		return
+	}
+
+	result := ListAllMyBucketsResult{
+		Xmlns: "http://s3.amazonaws.com/doc/2006-03-01/",
+		Owner: Owner{
+			ID:          "massive-storage",
+			DisplayName: "massive-storage",
+		},
+		Buckets: Buckets{
+			Bucket: make([]Bucket, len(buckets)),
+		},
+	}
+
+	for i, b := range buckets {
+		result.Buckets.Bucket[i] = Bucket{
+			Name:         b.Name,
+			CreationDate: b.CreationDate,
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusOK)
+	xml.NewEncoder(w).Encode(result)
+}
+
+// handleBucketOperation handles bucket-level operations
+func (h *Handler) handleBucketOperation(w http.ResponseWriter, r *http.Request, bucket string) {
+	switch r.Method {
+	case http.MethodHead:
+		// HeadBucket
+		h.handleHeadBucket(w, r, bucket)
+	case http.MethodGet:
+		// ListObjectsV2
+		h.handleListObjectsV2(w, r, bucket)
+	case http.MethodPut:
+		// CreateBucket
+		h.handleCreateBucket(w, r, bucket)
+	case http.MethodDelete:
+		// DeleteBucket
+		h.handleDeleteBucket(w, r, bucket)
+	default:
+		WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket)
+	}
+}
+
+// handleHeadBucket handles HEAD /{bucket}
+func (h *Handler) handleHeadBucket(w http.ResponseWriter, r *http.Request, bucket string) {
+	exists, err := h.storage.BucketExists(bucket)
+	if err != nil {
+		WriteErrorResponse(w, ErrCodeInternalError, "/"+bucket)
+		return
+	}
+
+	if !exists {
+		WriteErrorResponse(w, ErrCodeNoSuchBucket, "/"+bucket)
+		return
+	}
+
+	w.WriteHeader(http.StatusOK)
+}
+
+// handleCreateBucket handles PUT /{bucket}
+func (h *Handler) handleCreateBucket(w http.ResponseWriter, r *http.Request, bucket string) {
+	err := h.storage.CreateBucket(bucket)
+	if err != nil {
+		errCode := ConvertStorageError(err)
+		WriteErrorResponse(w, errCode, "/"+bucket)
+		return
+	}
+
+	w.WriteHeader(http.StatusOK)
+}
+
+// handleDeleteBucket handles DELETE /{bucket}
+func (h *Handler) handleDeleteBucket(w http.ResponseWriter, r *http.Request, bucket string) {
+	err := h.storage.DeleteBucket(bucket)
+	if err != nil {
+		errCode := ConvertStorageError(err)
+		WriteErrorResponse(w, errCode, "/"+bucket)
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleListObjectsV2 handles GET /{bucket}?list-type=2
+func (h *Handler) handleListObjectsV2(w http.ResponseWriter, r *http.Request, bucket string) {
+	// Check if bucket exists
+	exists, err := h.storage.BucketExists(bucket)
+	if err != nil {
+		WriteErrorResponse(w, ErrCodeInternalError, "/"+bucket)
+		return
+	}
+	if !exists {
+		WriteErrorResponse(w, ErrCodeNoSuchBucket, "/"+bucket)
+		return
+	}
+
+	// Parse query parameters
+	query := r.URL.Query()
+	prefix := query.Get("prefix")
+	delimiter := query.Get("delimiter")
+	maxKeys := 1000
+	if mk := query.Get("max-keys"); mk != "" {
+		if parsed, err := strconv.Atoi(mk); err == nil && parsed > 0 {
+			maxKeys = parsed
+		}
+	}
+	startAfter := query.Get("start-after")
+	continuationToken := query.Get("continuation-token")
+
+	// For now, we'll implement basic listing without pagination
+	objects, err := h.storage.ListObjects(bucket, prefix)
+	if err != nil {
+		errCode := ConvertStorageError(err)
+		WriteErrorResponse(w, errCode, "/"+bucket)
+		return
+	}
+
+	// Apply start-after or continuation-token filtering
+	startKey := startAfter
+	if continuationToken != "" {
+		startKey = continuationToken
+	}
+
+	var filteredObjects []storage.ObjectInfo
+	for _, obj := range objects {
+		if startKey != "" && obj.Key <= startKey {
+			continue
+		}
+		filteredObjects = append(filteredObjects, obj)
+	}
+
+	// Handle delimiter (common prefixes)
+	var contents []Contents
+	commonPrefixMap := make(map[string]bool)
+
+	for _, obj := range filteredObjects {
+		relativeKey := obj.Key
+		if prefix != "" {
+			relativeKey = strings.TrimPrefix(obj.Key, prefix)
+		}
+
+		if delimiter != "" {
+			idx := strings.Index(relativeKey, delimiter)
+			if idx >= 0 {
+				// This is a "directory" - add to common prefixes
+				commonPrefix := prefix + relativeKey[:idx+len(delimiter)]
+				commonPrefixMap[commonPrefix] = true
+				continue
+			}
+		}
+
+		contents = append(contents, Contents{
+			Key:          obj.Key,
+			LastModified: obj.Metadata.LastModified,
+			ETag:         fmt.Sprintf(`"%s"`, obj.Metadata.ETag),
+			Size:         obj.Metadata.Size,
+			StorageClass: "STANDARD",
+		})
+	}
+
+	// Convert common prefix map to slice
+	var commonPrefixes []CommonPrefix
+	for cp := range commonPrefixMap {
+		commonPrefixes = append(commonPrefixes, CommonPrefix{Prefix: cp})
+	}
+
+	// Limit to maxKeys
+	isTruncated := false
+	var nextContinuationToken string
+
+	if len(contents) > maxKeys {
+		isTruncated = true
+		nextContinuationToken = contents[maxKeys-1].Key
+		contents = contents[:maxKeys]
+	}
+
+	result := ListBucketResult{
+		Xmlns:                 "http://s3.amazonaws.com/doc/2006-03-01/",
+		Name:                  bucket,
+		Prefix:                prefix,
+		MaxKeys:               maxKeys,
+		IsTruncated:           isTruncated,
+		Contents:              contents,
+		KeyCount:              len(contents),
+		ContinuationToken:     continuationToken,
+		NextContinuationToken: nextContinuationToken,
+		StartAfter:            startAfter,
+		Delimiter:             delimiter,
+		CommonPrefixes:        commonPrefixes,
+	}
+
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusOK)
+	xml.NewEncoder(w).Encode(result)
+}
+
+// handleObjectOperation handles object-level operations
+func (h *Handler) handleObjectOperation(w http.ResponseWriter, r *http.Request, bucket, key string) {
+	switch r.Method {
+	case http.MethodHead:
+		// HeadObject
+		h.handleHeadObject(w, r, bucket, key)
+	case http.MethodGet:
+		// GetObject
+		h.handleGetObject(w, r, bucket, key)
+	case http.MethodPut:
+		// PutObject
+		h.handlePutObject(w, r, bucket, key)
+	case http.MethodDelete:
+		// DeleteObject
+		h.handleDeleteObject(w, r, bucket, key)
+	default:
+		WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket+"/"+key)
+	}
+}
+
+// handleHeadObject handles HEAD /{bucket}/{key}
+func (h *Handler) handleHeadObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
+	metadata, err := h.storage.HeadObject(bucket, key)
+	if err != nil {
+		errCode := ConvertStorageError(err)
+		WriteErrorResponse(w, errCode, "/"+bucket+"/"+key)
+		return
+	}
+
+	w.Header().Set("Content-Type", metadata.ContentType)
+	w.Header().Set("Content-Length", strconv.FormatInt(metadata.Size, 10))
+	w.Header().Set("ETag", fmt.Sprintf(`"%s"`, metadata.ETag))
+	w.Header().Set("Last-Modified", metadata.LastModified.UTC().Format(http.TimeFormat))
+
+	// Add custom metadata headers
+	for k, v := range metadata.CustomMetadata {
+		w.Header().Set("x-amz-meta-"+k, v)
+	}
+
+	w.WriteHeader(http.StatusOK)
+}
+
+// handleGetObject handles GET /{bucket}/{key}
+func (h *Handler) handleGetObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
+	reader, metadata, err := h.storage.GetObject(bucket, key)
+	if err != nil {
+		errCode := ConvertStorageError(err)
+		WriteErrorResponse(w, errCode, "/"+bucket+"/"+key)
+		return
+	}
+	defer reader.Close()
+
+	w.Header().Set("Content-Type", metadata.ContentType)
+	w.Header().Set("Content-Length", strconv.FormatInt(metadata.Size, 10))
+	w.Header().Set("ETag", fmt.Sprintf(`"%s"`, metadata.ETag))
+	w.Header().Set("Last-Modified", metadata.LastModified.UTC().Format(http.TimeFormat))
+
+	// Add custom metadata headers
+	for k, v := range metadata.CustomMetadata {
+		w.Header().Set("x-amz-meta-"+k, v)
+	}
+
+	w.WriteHeader(http.StatusOK)
+	io.Copy(w, reader)
+}
+
+// handlePutObject handles PUT /{bucket}/{key}
+func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
+	contentType := r.Header.Get("Content-Type")
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+
+	// Parse custom metadata from x-amz-meta-* headers
+	customMetadata := make(map[string]string)
+	for k, v := range r.Header {
+		if strings.HasPrefix(strings.ToLower(k), "x-amz-meta-") {
+			metaKey := strings.TrimPrefix(strings.ToLower(k), "x-amz-meta-")
+			if len(v) > 0 {
+				customMetadata[metaKey] = v[0]
+			}
+		}
+	}
+
+	metadata := storage.ObjectMetadata{
+		ContentType:    contentType,
+		CustomMetadata: customMetadata,
+	}
+
+	err := h.storage.PutObject(bucket, key, r.Body, metadata)
+	if err != nil {
+		errCode := ConvertStorageError(err)
+		WriteErrorResponse(w, errCode, "/"+bucket+"/"+key)
+		return
+	}
+
+	// Get the object metadata to return ETag
+	objMeta, err := h.storage.HeadObject(bucket, key)
+	if err == nil {
+		w.Header().Set("ETag", fmt.Sprintf(`"%s"`, objMeta.ETag))
+	}
+
+	w.WriteHeader(http.StatusOK)
+}
+
+// handleDeleteObject handles DELETE /{bucket}/{key}
+func (h *Handler) handleDeleteObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
+	err := h.storage.DeleteObject(bucket, key)
+	if err != nil {
+		// S3 returns 204 even if the object doesn't exist
+		// But we'll follow the spec and return error for bucket not found
+		errCode := ConvertStorageError(err)
+		if errCode.Code != "NoSuchKey" {
+			WriteErrorResponse(w, errCode, "/"+bucket+"/"+key)
+			return
+		}
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}

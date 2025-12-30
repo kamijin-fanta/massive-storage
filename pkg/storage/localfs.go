@@ -285,6 +285,15 @@ func (fs *LocalFS) GetObject(bucket, key string) (io.ReadCloser, *ObjectMetadata
 		return nil, nil, err
 	}
 
+	// Check if bucket exists first
+	exists, err := fs.BucketExists(bucket)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !exists {
+		return nil, nil, storageerrors.ErrBucketNotFound
+	}
+
 	// Load metadata first
 	metadata, err := fs.loadMetadata(bucket, key)
 	if err != nil {
@@ -310,6 +319,15 @@ func (fs *LocalFS) HeadObject(bucket, key string) (*ObjectMetadata, error) {
 	}
 	if err := validateObjectKey(key); err != nil {
 		return nil, err
+	}
+
+	// Check if bucket exists first
+	exists, err := fs.BucketExists(bucket)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, storageerrors.ErrBucketNotFound
 	}
 
 	return fs.loadMetadata(bucket, key)
