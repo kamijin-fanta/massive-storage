@@ -105,6 +105,20 @@ var (
 		Message:    "The Content-MD5 or checksum value you specified did not match what we received",
 		HTTPStatus: http.StatusBadRequest,
 	}
+
+	// ErrCodeEntityTooLarge - object size exceeds maximum
+	ErrCodeEntityTooLarge = S3ErrorCode{
+		Code:       "EntityTooLarge",
+		Message:    "Your proposed upload exceeds the maximum allowed object size",
+		HTTPStatus: http.StatusBadRequest,
+	}
+
+	// ErrCodeMissingContentLength - Content-Length header is missing
+	ErrCodeMissingContentLength = S3ErrorCode{
+		Code:       "MissingContentLength",
+		Message:    "You must provide the Content-Length HTTP header",
+		HTTPStatus: http.StatusLengthRequired,
+	}
 )
 
 // WriteErrorResponse writes an S3-compatible error response

@@ -15,26 +15,42 @@ import (
 
 // Handler implements S3-compatible HTTP API handlers
 type Handler struct {
-	storage   storage.Storage
-	verifier  *SignatureVerifier
-	enableAuth bool
+	storage       storage.Storage
+	verifier      *SignatureVerifier
+	enableAuth    bool
+	maxObjectSize int64
 }
 
 // NewHandler creates a new S3 API handler
 func NewHandler(store storage.Storage) *Handler {
 	return &Handler{
-		storage:   store,
-		enableAuth: false,
+		storage:       store,
+		enableAuth:    false,
+		maxObjectSize: 5 * 1024 * 1024 * 1024, // 5GB default
 	}
 }
 
 // NewHandlerWithAuth creates a new S3 API handler with authentication enabled
 func NewHandlerWithAuth(store storage.Storage, accessKey, secretKey string) *Handler {
 	return &Handler{
-		storage:   store,
-		verifier:  NewSignatureVerifier(accessKey, secretKey),
-		enableAuth: true,
+		storage:       store,
+		verifier:      NewSignatureVerifier(accessKey, secretKey),
+		enableAuth:    true,
+		maxObjectSize: 5 * 1024 * 1024 * 1024, // 5GB default
 	}
+}
+
+// NewHandlerWithConfig creates a new S3 API handler with full configuration
+func NewHandlerWithConfig(store storage.Storage, accessKey, secretKey string, enableAuth bool, maxObjectSize int64) *Handler {
+	handler := &Handler{
+		storage:       store,
+		enableAuth:    enableAuth,
+		maxObjectSize: maxObjectSize,
+	}
+	if enableAuth {
+		handler.verifier = NewSignatureVerifier(accessKey, secretKey)
+	}
+	return handler
 }
 
 // ServeHTTP routes incoming requests to the appropriate handler
@@ -363,6 +379,18 @@ func (h *Handler) handleGetObject(w http.ResponseWriter, r *http.Request, bucket
 
 // handlePutObject handles PUT /{bucket}/{key}
 func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
+	// Check Content-Length to prevent resource exhaustion
+	contentLength := r.ContentLength
+	if contentLength < 0 {
+		WriteErrorResponse(w, ErrCodeMissingContentLength, "/"+bucket+"/"+key)
+		return
+	}
+
+	if h.maxObjectSize > 0 && contentLength > h.maxObjectSize {
+		WriteErrorResponse(w, ErrCodeEntityTooLarge, "/"+bucket+"/"+key)
+		return
+	}
+
 	contentType := r.Header.Get("Content-Type")
 	if contentType == "" {
 		contentType = "application/octet-stream"
@@ -468,11 +496,12 @@ func (h *Handler) handleAuthError(w http.ResponseWriter, r *http.Request, err er
 	switch {
 	case strings.Contains(errMsg, "missing authorization header"):
 		errCode = ErrCodeMissingSecurityHeader
-	case strings.Contains(errMsg, "invalid access key"):
-		errCode = ErrCodeInvalidAccessKeyId
 	case strings.Contains(errMsg, "request time too skewed"):
 		errCode = ErrCodeRequestTimeTooSkewed
-	case strings.Contains(errMsg, "signature does not match"):
+	case strings.Contains(errMsg, "invalid access key"),
+	     strings.Contains(errMsg, "signature does not match"):
+		// Don't distinguish between invalid key and invalid signature
+		// to prevent information leakage about valid access keys
 		errCode = ErrCodeSignatureDoesNotMatch
 	default:
 		errCode = ErrCodeAccessDenied

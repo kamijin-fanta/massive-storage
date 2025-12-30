@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -78,8 +79,8 @@ func (sv *SignatureVerifier) VerifyRequest(r *http.Request) error {
 		return err
 	}
 
-	// Compare signatures
-	if expectedSignature != providedSignature {
+	// Compare signatures using constant-time comparison to prevent timing attacks
+	if subtle.ConstantTimeCompare([]byte(expectedSignature), []byte(providedSignature)) != 1 {
 		return fmt.Errorf("signature does not match")
 	}
 

@@ -70,8 +70,9 @@ func TestSignatureVerification(t *testing.T) {
 		}
 
 		body := w.Body.String()
-		if !strings.Contains(body, "InvalidAccessKeyId") {
-			t.Errorf("Expected InvalidAccessKeyId error, got: %s", body)
+		// After security fix: invalid access key returns SignatureDoesNotMatch to prevent information leakage
+		if !strings.Contains(body, "SignatureDoesNotMatch") {
+			t.Errorf("Expected SignatureDoesNotMatch error, got: %s", body)
 		}
 	})
 

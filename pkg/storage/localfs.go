@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/kamijin-fanta/massive-storage/pkg/checksum"
 	storageerrors "github.com/kamijin-fanta/massive-storage/pkg/errors"
@@ -24,8 +25,8 @@ type LocalFS struct {
 
 // NewLocalFS creates a new LocalFS storage
 func NewLocalFS(rootDir string) (*LocalFS, error) {
-	// Ensure root directory exists
-	if err := os.MkdirAll(rootDir, 0755); err != nil {
+	// Ensure root directory exists with secure permissions
+	if err := os.MkdirAll(rootDir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create root directory: %w", err)
 	}
 
@@ -35,13 +36,29 @@ func NewLocalFS(rootDir string) (*LocalFS, error) {
 }
 
 // getBucketPath returns the filesystem path for a bucket
+// Returns empty string if the path would escape rootDir
 func (fs *LocalFS) getBucketPath(bucket string) string {
-	return filepath.Join(fs.rootDir, bucket)
+	path := filepath.Join(fs.rootDir, bucket)
+	// Ensure the resolved path is within rootDir
+	absRoot, _ := filepath.Abs(fs.rootDir)
+	absPath, _ := filepath.Abs(path)
+	if !strings.HasPrefix(absPath, absRoot+string(filepath.Separator)) && absPath != absRoot {
+		return ""
+	}
+	return path
 }
 
 // getObjectPath returns the filesystem path for an object
+// Returns empty string if the path would escape rootDir
 func (fs *LocalFS) getObjectPath(bucket, key string) string {
-	return filepath.Join(fs.rootDir, bucket, key)
+	path := filepath.Join(fs.rootDir, bucket, key)
+	// Ensure the resolved path is within rootDir
+	absRoot, _ := filepath.Abs(fs.rootDir)
+	absPath, _ := filepath.Abs(path)
+	if !strings.HasPrefix(absPath, absRoot+string(filepath.Separator)) && absPath != absRoot {
+		return ""
+	}
+	return path
 }
 
 // getMetadataPath returns the filesystem path for object metadata
@@ -80,10 +97,26 @@ func validateBucketName(bucket string) error {
 	if bucket == "" {
 		return storageerrors.ErrInvalidBucketName
 	}
-	// Basic validation: no slashes, no dots at start/end
-	if strings.Contains(bucket, "/") || strings.HasPrefix(bucket, ".") || strings.HasSuffix(bucket, ".") {
+
+	// Check for path traversal attempts
+	if strings.Contains(bucket, "..") || strings.Contains(bucket, "/") ||
+	   strings.Contains(bucket, "\\") || strings.HasPrefix(bucket, ".") ||
+	   strings.HasSuffix(bucket, ".") {
 		return storageerrors.ErrInvalidBucketName
 	}
+
+	// Check for null bytes and control characters
+	for _, r := range bucket {
+		if r == 0 || unicode.IsControl(r) {
+			return storageerrors.ErrInvalidBucketName
+		}
+	}
+
+	// Check for absolute paths
+	if filepath.IsAbs(bucket) {
+		return storageerrors.ErrInvalidBucketName
+	}
+
 	return nil
 }
 
@@ -92,6 +125,31 @@ func validateObjectKey(key string) error {
 	if key == "" {
 		return storageerrors.ErrInvalidObjectKey
 	}
+
+	// Check for path traversal attempts
+	if strings.Contains(key, "..") {
+		return storageerrors.ErrInvalidObjectKey
+	}
+
+	// Check for null bytes and control characters (except newlines which S3 allows)
+	for _, r := range key {
+		if r == 0 || (unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t') {
+			return storageerrors.ErrInvalidObjectKey
+		}
+	}
+
+	// Check for absolute paths
+	if filepath.IsAbs(key) {
+		return storageerrors.ErrInvalidObjectKey
+	}
+
+	// Additional safety: clean the path and ensure it hasn't changed
+	cleaned := filepath.Clean(key)
+	// If cleaning changes the path significantly, it's suspicious
+	if strings.HasPrefix(cleaned, "..") || strings.HasPrefix(cleaned, "/") {
+		return storageerrors.ErrInvalidObjectKey
+	}
+
 	return nil
 }
 
@@ -108,8 +166,8 @@ func (fs *LocalFS) CreateBucket(bucket string) error {
 		return storageerrors.ErrBucketAlreadyExists
 	}
 
-	// Create bucket directory
-	if err := os.MkdirAll(bucketPath, 0755); err != nil {
+	// Create bucket directory with secure permissions
+	if err := os.MkdirAll(bucketPath, 0700); err != nil {
 		return fmt.Errorf("failed to create bucket: %w", err)
 	}
 
@@ -220,8 +278,8 @@ func (fs *LocalFS) BucketExists(bucket string) (bool, error) {
 func (fs *LocalFS) saveMetadata(bucket, key string, metadata ObjectMetadata) error {
 	metadataPath := fs.getMetadataPath(bucket, key)
 
-	// Ensure parent directory exists
-	if err := os.MkdirAll(filepath.Dir(metadataPath), 0755); err != nil {
+	// Ensure parent directory exists with secure permissions
+	if err := os.MkdirAll(filepath.Dir(metadataPath), 0700); err != nil {
 		return fmt.Errorf("failed to create metadata directory: %w", err)
 	}
 
@@ -277,8 +335,8 @@ func (fs *LocalFS) PutObject(bucket, key string, data io.Reader, metadata Object
 
 	objectPath := fs.getObjectPath(bucket, key)
 
-	// Ensure parent directory exists
-	if err := os.MkdirAll(filepath.Dir(objectPath), 0755); err != nil {
+	// Ensure parent directory exists with secure permissions
+	if err := os.MkdirAll(filepath.Dir(objectPath), 0700); err != nil {
 		return fmt.Errorf("failed to create object directory: %w", err)
 	}
 

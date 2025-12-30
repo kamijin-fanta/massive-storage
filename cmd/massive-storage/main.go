@@ -11,7 +11,10 @@ import (
 
 func main() {
 	// Load configuration
-	cfg := config.LoadConfig()
+	cfg, err := config.LoadConfig()
+	if err != nil {
+		log.Fatalf("Failed to load configuration: %v", err)
+	}
 	log.Printf("Starting massive-storage S3-compatible server")
 	log.Printf("Data directory: %s", cfg.DataDir)
 	log.Printf("Listen address: %s", cfg.ListenAddr)
@@ -22,15 +25,14 @@ func main() {
 		log.Fatalf("Failed to initialize storage: %v", err)
 	}
 
-	// Create S3 API handler
-	var handler http.Handler
+	// Create S3 API handler with full configuration
+	handler := s3.NewHandlerWithConfig(store, cfg.AccessKey, cfg.SecretKey, cfg.EnableAuth, cfg.MaxObjectSize)
 	if cfg.EnableAuth {
-		handler = s3.NewHandlerWithAuth(store, cfg.AccessKey, cfg.SecretKey)
 		log.Printf("Authentication enabled (Access Key: %s)", cfg.AccessKey)
 	} else {
-		handler = s3.NewHandler(store)
 		log.Printf("Authentication disabled (anonymous access allowed)")
 	}
+	log.Printf("Max object size: %d bytes (%.2f GB)", cfg.MaxObjectSize, float64(cfg.MaxObjectSize)/(1024*1024*1024))
 
 	// Start HTTP server
 	log.Printf("Server listening on %s", cfg.ListenAddr)
