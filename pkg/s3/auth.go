@@ -104,11 +104,17 @@ func (sv *SignatureVerifier) parseAuthHeader(authHeader string) (*Credentials, [
 	}
 
 	authHeader = strings.TrimPrefix(authHeader, algorithm+" ")
-	parts := strings.Split(authHeader, ", ")
+
+	// Split by comma and trim spaces from each part
+	// This handles both "Credential=..., SignedHeaders=..., Signature=..." (AWS SDK)
+	// and "Credential=...,SignedHeaders=...,Signature=..." (MinIO SDK) formats
+	parts := strings.Split(authHeader, ",")
 
 	var credentialStr, signedHeadersStr, signature string
 
 	for _, part := range parts {
+		// Trim any leading/trailing whitespace from each part
+		part = strings.TrimSpace(part)
 		if strings.HasPrefix(part, "Credential=") {
 			credentialStr = strings.TrimPrefix(part, "Credential=")
 		} else if strings.HasPrefix(part, "SignedHeaders=") {
