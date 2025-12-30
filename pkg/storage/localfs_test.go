@@ -702,3 +702,90 @@ func TestCompleteMultipartUploadEntityTooSmall(t *testing.T) {
 		t.Errorf("Expected ErrEntityTooSmall, got %v", err)
 	}
 }
+
+// TestPutObjectNonexistentBucket tests that PutObject returns error for nonexistent bucket
+func TestPutObjectNonexistentBucket(t *testing.T) {
+	fs, _ := NewLocalFS(t.TempDir())
+
+	// Do not create bucket
+
+	data := bytes.NewReader([]byte("test content"))
+	metadata := ObjectMetadata{
+		ContentType: "text/plain",
+	}
+
+	err := fs.PutObject("nonexistent-bucket", "test.txt", data, metadata)
+
+	if err != storageerrors.ErrBucketNotFound {
+		t.Errorf("Expected ErrBucketNotFound, got %v", err)
+	}
+
+	// Verify bucket was not automatically created
+	exists, _ := fs.BucketExists("nonexistent-bucket")
+	if exists {
+		t.Error("Bucket should not have been automatically created")
+	}
+}
+
+// TestInitiateMultipartUploadNonexistentBucket tests that InitiateMultipartUpload returns error for nonexistent bucket
+func TestInitiateMultipartUploadNonexistentBucket(t *testing.T) {
+	fs, _ := NewLocalFS(t.TempDir())
+
+	// Do not create bucket
+
+	metadata := ObjectMetadata{
+		ContentType: "text/plain",
+	}
+
+	_, err := fs.InitiateMultipartUpload("nonexistent-bucket", "test.txt", metadata)
+
+	if err != storageerrors.ErrBucketNotFound {
+		t.Errorf("Expected ErrBucketNotFound, got %v", err)
+	}
+
+	// Verify bucket was not automatically created
+	exists, _ := fs.BucketExists("nonexistent-bucket")
+	if exists {
+		t.Error("Bucket should not have been automatically created")
+	}
+}
+
+// TestUploadPartNonexistentBucket tests that UploadPart returns error when bucket is deleted
+func TestUploadPartNonexistentBucket(t *testing.T) {
+	fs, _ := NewLocalFS(t.TempDir())
+
+	// Create bucket and initiate multipart upload
+	err := fs.CreateBucket("test-bucket")
+	if err != nil {
+		t.Fatalf("Failed to create bucket: %v", err)
+	}
+
+	metadata := ObjectMetadata{
+		ContentType: "text/plain",
+	}
+
+	uploadID, err := fs.InitiateMultipartUpload("test-bucket", "test.txt", metadata)
+	if err != nil {
+		t.Fatalf("Failed to initiate multipart upload: %v", err)
+	}
+
+	// Abort multipart upload to clean up
+	err = fs.AbortMultipartUpload("test-bucket", "test.txt", uploadID)
+	if err != nil {
+		t.Fatalf("Failed to abort multipart upload: %v", err)
+	}
+
+	// Delete bucket
+	err = fs.DeleteBucket("test-bucket")
+	if err != nil {
+		t.Fatalf("Failed to delete bucket: %v", err)
+	}
+
+	// Try to upload part
+	data := bytes.NewReader([]byte("part content"))
+	_, err = fs.UploadPart("test-bucket", "test.txt", uploadID, 1, data)
+
+	if err != storageerrors.ErrBucketNotFound {
+		t.Errorf("Expected ErrBucketNotFound, got %v", err)
+	}
+}

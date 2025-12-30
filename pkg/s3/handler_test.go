@@ -1002,3 +1002,109 @@ func TestPutObjectAwsChunkedMultipleChunks(t *testing.T) {
 		t.Errorf("Expected 'abcdefghi', got %q", getW.Body.String())
 	}
 }
+
+// TestPutObjectNonexistentBucket tests that PutObject returns NoSuchBucket error
+func TestPutObjectNonexistentBucket(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	// Do not create bucket
+
+	body := strings.NewReader("test content")
+	req := httptest.NewRequest(http.MethodPut, "/nonexistent-bucket/test.txt", body)
+	req.Header.Set("Content-Type", "text/plain")
+
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusNotFound {
+		t.Errorf("Expected status 404, got %d", w.Code)
+	}
+
+	var errorResp ErrorResponse
+	err := xml.Unmarshal(w.Body.Bytes(), &errorResp)
+	if err != nil {
+		t.Fatalf("Failed to unmarshal error response: %v", err)
+	}
+
+	if errorResp.Code != "NoSuchBucket" {
+		t.Errorf("Expected error code 'NoSuchBucket', got %q", errorResp.Code)
+	}
+
+	// Verify bucket was not automatically created
+	exists, _ := handler.storage.BucketExists("nonexistent-bucket")
+	if exists {
+		t.Error("Bucket should not have been automatically created")
+	}
+}
+
+// TestInitiateMultipartUploadNonexistentBucket tests multipart upload to nonexistent bucket
+func TestInitiateMultipartUploadNonexistentBucket(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	// Do not create bucket
+
+	req := httptest.NewRequest(http.MethodPost, "/nonexistent-bucket/test.txt?uploads", nil)
+	req.Header.Set("Content-Type", "text/plain")
+
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusNotFound {
+		t.Errorf("Expected status 404, got %d", w.Code)
+	}
+
+	var errorResp ErrorResponse
+	err := xml.Unmarshal(w.Body.Bytes(), &errorResp)
+	if err != nil {
+		t.Fatalf("Failed to unmarshal error response: %v", err)
+	}
+
+	if errorResp.Code != "NoSuchBucket" {
+		t.Errorf("Expected error code 'NoSuchBucket', got %q", errorResp.Code)
+	}
+
+	// Verify bucket was not automatically created
+	exists, _ := handler.storage.BucketExists("nonexistent-bucket")
+	if exists {
+		t.Error("Bucket should not have been automatically created")
+	}
+}
+
+// TestUploadPartNonexistentBucket tests that UploadPart returns NoSuchBucket error
+func TestUploadPartNonexistentBucket(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	// Create bucket and initiate multipart upload
+	handler.storage.CreateBucket("test-bucket")
+	uploadID, _ := handler.storage.InitiateMultipartUpload("test-bucket", "test.txt", storage.ObjectMetadata{})
+
+	// Abort multipart upload to clean up
+	handler.storage.AbortMultipartUpload("test-bucket", "test.txt", uploadID)
+
+	// Delete bucket
+	handler.storage.DeleteBucket("test-bucket")
+
+	// Try to upload part
+	body := strings.NewReader("part content")
+	req := httptest.NewRequest(http.MethodPut, "/test-bucket/test.txt?uploadId="+uploadID+"&partNumber=1", body)
+
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusNotFound {
+		t.Errorf("Expected status 404, got %d", w.Code)
+	}
+
+	var errorResp ErrorResponse
+	err := xml.Unmarshal(w.Body.Bytes(), &errorResp)
+	if err != nil {
+		t.Fatalf("Failed to unmarshal error response: %v", err)
+	}
+
+	if errorResp.Code != "NoSuchBucket" {
+		t.Errorf("Expected error code 'NoSuchBucket', got %q", errorResp.Code)
+	}
+}

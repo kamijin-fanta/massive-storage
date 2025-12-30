@@ -339,8 +339,15 @@ func (fs *LocalFS) PutObject(bucket, key string, data io.Reader, metadata Object
 	objectPath := fs.getObjectPath(bucket, key)
 
 	// Ensure parent directory exists with secure permissions
-	if err := os.MkdirAll(filepath.Dir(objectPath), 0700); err != nil {
-		return fmt.Errorf("failed to create object directory: %w", err)
+	// Do not create bucket directory itself (already confirmed to exist)
+	// Only create subdirectories if the key contains directory structure
+	objectDir := filepath.Dir(objectPath)
+	bucketPath := fs.getBucketPath(bucket)
+
+	if objectDir != bucketPath {
+		if err := os.MkdirAll(objectDir, 0700); err != nil {
+			return fmt.Errorf("failed to create object directory: %w", err)
+		}
 	}
 
 	// Create temporary file
@@ -684,6 +691,15 @@ func (fs *LocalFS) UploadPart(bucket, key, uploadID string, partNumber int, data
 	}
 	if err := validateUploadID(uploadID); err != nil {
 		return nil, err
+	}
+
+	// Check if bucket exists
+	exists, err := fs.BucketExists(bucket)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, storageerrors.ErrBucketNotFound
 	}
 
 	// Validate part number (1-10000)
