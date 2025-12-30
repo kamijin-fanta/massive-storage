@@ -23,7 +23,14 @@ func main() {
 	}
 
 	// Create S3 API handler
-	handler := s3.NewHandler(store)
+	var handler http.Handler
+	if cfg.EnableAuth {
+		handler = s3.NewHandlerWithAuth(store, cfg.AccessKey, cfg.SecretKey)
+		log.Printf("Authentication enabled (Access Key: %s)", cfg.AccessKey)
+	} else {
+		handler = s3.NewHandler(store)
+		log.Printf("Authentication disabled (anonymous access allowed)")
+	}
 
 	// Start HTTP server
 	log.Printf("Server listening on %s", cfg.ListenAddr)

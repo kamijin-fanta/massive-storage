@@ -63,6 +63,41 @@ var (
 		Message:    "We encountered an internal error. Please try again.",
 		HTTPStatus: http.StatusInternalServerError,
 	}
+
+	// ErrCodeAccessDenied - access denied
+	ErrCodeAccessDenied = S3ErrorCode{
+		Code:       "AccessDenied",
+		Message:    "Access Denied",
+		HTTPStatus: http.StatusForbidden,
+	}
+
+	// ErrCodeSignatureDoesNotMatch - signature mismatch
+	ErrCodeSignatureDoesNotMatch = S3ErrorCode{
+		Code:       "SignatureDoesNotMatch",
+		Message:    "The request signature we calculated does not match the signature you provided",
+		HTTPStatus: http.StatusForbidden,
+	}
+
+	// ErrCodeInvalidAccessKeyId - invalid access key
+	ErrCodeInvalidAccessKeyId = S3ErrorCode{
+		Code:       "InvalidAccessKeyId",
+		Message:    "The AWS Access Key Id you provided does not exist in our records",
+		HTTPStatus: http.StatusForbidden,
+	}
+
+	// ErrCodeRequestTimeTooSkewed - request time too skewed
+	ErrCodeRequestTimeTooSkewed = S3ErrorCode{
+		Code:       "RequestTimeTooSkewed",
+		Message:    "The difference between the request time and the current time is too large",
+		HTTPStatus: http.StatusForbidden,
+	}
+
+	// ErrCodeMissingSecurityHeader - missing authorization header
+	ErrCodeMissingSecurityHeader = S3ErrorCode{
+		Code:       "MissingSecurityHeader",
+		Message:    "Your request was missing a required header",
+		HTTPStatus: http.StatusBadRequest,
+	}
 )
 
 // WriteErrorResponse writes an S3-compatible error response

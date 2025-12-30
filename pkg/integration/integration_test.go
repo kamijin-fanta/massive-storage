@@ -553,3 +553,195 @@ func TestAWSSDKv2(t *testing.T) {
 		}
 	})
 }
+
+// setupAuthTestServer starts a local S3-compatible server with authentication enabled
+func setupAuthTestServer(t *testing.T, accessKey, secretKey string) *testServer {
+	// Create temporary directory
+	tmpDir, err := os.MkdirTemp("", "s3-auth-test-*")
+	if err != nil {
+		t.Fatalf("Failed to create temp dir: %v", err)
+	}
+
+	// Initialize storage
+	store, err := storage.NewLocalFS(tmpDir)
+	if err != nil {
+		os.RemoveAll(tmpDir)
+		t.Fatalf("Failed to create storage: %v", err)
+	}
+
+	// Create S3 handler with authentication
+	handler := s3handler.NewHandlerWithAuth(store, accessKey, secretKey)
+
+	// Find available port
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		os.RemoveAll(tmpDir)
+		t.Fatalf("Failed to find available port: %v", err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	listener.Close()
+
+	// Start HTTP server
+	endpoint := fmt.Sprintf("127.0.0.1:%d", port)
+	server := &http.Server{
+		Addr:    endpoint,
+		Handler: handler,
+	}
+
+	go func() {
+		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			t.Logf("Server error: %v", err)
+		}
+	}()
+
+	// Wait for server to start
+	time.Sleep(100 * time.Millisecond)
+
+	cleanup := func() {
+		server.Close()
+		os.RemoveAll(tmpDir)
+	}
+
+	return &testServer{
+		endpoint: endpoint,
+		server:   server,
+		dataDir:  tmpDir,
+		cleanup:  cleanup,
+	}
+}
+
+// TestWithAuthentication tests S3 operations with AWS Signature V4 authentication
+func TestWithAuthentication(t *testing.T) {
+	accessKey := "testAccessKey"
+	secretKey := "testSecretKey"
+
+	ts := setupAuthTestServer(t, accessKey, secretKey)
+	defer ts.cleanup()
+
+	ctx := context.Background()
+
+	// Test with MinIO SDK
+	t.Run("MinIO SDK - With Valid Credentials", func(t *testing.T) {
+		client, err := minio.New(ts.endpoint, &minio.Options{
+			Creds:  miniocreds.NewStaticV4(accessKey, secretKey, ""),
+			Secure: false,
+		})
+		if err != nil {
+			t.Fatalf("Failed to create MinIO client: %v", err)
+		}
+
+		// Test basic operations
+		bucketName := "auth-test-bucket"
+
+		// Create bucket
+		err = client.MakeBucket(ctx, bucketName, minio.MakeBucketOptions{})
+		if err != nil {
+			t.Fatalf("MakeBucket failed: %v", err)
+		}
+
+		// List buckets
+		buckets, err := client.ListBuckets(ctx)
+		if err != nil {
+			t.Fatalf("ListBuckets failed: %v", err)
+		}
+		if len(buckets) != 1 {
+			t.Errorf("Expected 1 bucket, got %d", len(buckets))
+		}
+
+		// Cleanup
+		client.RemoveBucket(ctx, bucketName)
+	})
+
+	t.Run("MinIO SDK - With Invalid Credentials", func(t *testing.T) {
+		client, err := minio.New(ts.endpoint, &minio.Options{
+			Creds:  miniocreds.NewStaticV4("wrongKey", "wrongSecret", ""),
+			Secure: false,
+		})
+		if err != nil {
+			t.Fatalf("Failed to create MinIO client: %v", err)
+		}
+
+		// Try to list buckets - should fail
+		_, err = client.ListBuckets(ctx)
+		if err == nil {
+			t.Error("Expected error with invalid credentials, got none")
+		}
+	})
+
+	t.Run("AWS SDK v2 - With Valid Credentials", func(t *testing.T) {
+		cfg := aws.Config{
+			Region: "us-east-1",
+			Credentials: credentials.NewStaticCredentialsProvider(
+				accessKey,
+				secretKey,
+				"",
+			),
+			EndpointResolverWithOptions: aws.EndpointResolverWithOptionsFunc(
+				func(service, region string, options ...interface{}) (aws.Endpoint, error) {
+					return aws.Endpoint{
+						URL:               "http://" + ts.endpoint,
+						HostnameImmutable: true,
+					}, nil
+				},
+			),
+		}
+
+		client := s3.NewFromConfig(cfg, func(o *s3.Options) {
+			o.UsePathStyle = true
+		})
+
+		// Test basic operations
+		bucketName := "aws-auth-test-bucket"
+
+		// Create bucket
+		_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{
+			Bucket: aws.String(bucketName),
+		})
+		if err != nil {
+			t.Fatalf("CreateBucket failed: %v", err)
+		}
+
+		// List buckets
+		result, err := client.ListBuckets(ctx, &s3.ListBucketsInput{})
+		if err != nil {
+			t.Fatalf("ListBuckets failed: %v", err)
+		}
+		if len(result.Buckets) < 1 {
+			t.Errorf("Expected at least 1 bucket, got %d", len(result.Buckets))
+		}
+
+		// Cleanup
+		client.DeleteBucket(ctx, &s3.DeleteBucketInput{
+			Bucket: aws.String(bucketName),
+		})
+	})
+
+	t.Run("AWS SDK v2 - With Invalid Credentials", func(t *testing.T) {
+		cfg := aws.Config{
+			Region: "us-east-1",
+			Credentials: credentials.NewStaticCredentialsProvider(
+				"wrongKey",
+				"wrongSecret",
+				"",
+			),
+			EndpointResolverWithOptions: aws.EndpointResolverWithOptionsFunc(
+				func(service, region string, options ...interface{}) (aws.Endpoint, error) {
+					return aws.Endpoint{
+						URL:               "http://" + ts.endpoint,
+						HostnameImmutable: true,
+					}, nil
+				},
+			),
+		}
+
+		client := s3.NewFromConfig(cfg, func(o *s3.Options) {
+			o.UsePathStyle = true
+		})
+
+		// Try to list buckets - should fail
+		_, err := client.ListBuckets(ctx, &s3.ListBucketsInput{})
+		if err == nil {
+			t.Error("Expected error with invalid credentials, got none")
+		}
+	})
+}

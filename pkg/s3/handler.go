@@ -13,18 +13,38 @@ import (
 
 // Handler implements S3-compatible HTTP API handlers
 type Handler struct {
-	storage storage.Storage
+	storage   storage.Storage
+	verifier  *SignatureVerifier
+	enableAuth bool
 }
 
 // NewHandler creates a new S3 API handler
 func NewHandler(store storage.Storage) *Handler {
 	return &Handler{
-		storage: store,
+		storage:   store,
+		enableAuth: false,
+	}
+}
+
+// NewHandlerWithAuth creates a new S3 API handler with authentication enabled
+func NewHandlerWithAuth(store storage.Storage, accessKey, secretKey string) *Handler {
+	return &Handler{
+		storage:   store,
+		verifier:  NewSignatureVerifier(accessKey, secretKey),
+		enableAuth: true,
 	}
 }
 
 // ServeHTTP routes incoming requests to the appropriate handler
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Verify signature if authentication is enabled
+	if h.enableAuth {
+		if err := h.verifySignature(r); err != nil {
+			h.handleAuthError(w, r, err)
+			return
+		}
+	}
+
 	// Parse path: /{bucket}/{key...}
 	path := strings.TrimPrefix(r.URL.Path, "/")
 	parts := strings.SplitN(path, "/", 2)
@@ -378,4 +398,33 @@ func (h *Handler) handleDeleteObject(w http.ResponseWriter, r *http.Request, buc
 	}
 
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// verifySignature verifies the AWS Signature V4 of the request
+func (h *Handler) verifySignature(r *http.Request) error {
+	if h.verifier == nil {
+		return fmt.Errorf("signature verifier not initialized")
+	}
+	return h.verifier.VerifyRequest(r)
+}
+
+// handleAuthError handles authentication errors and returns appropriate S3 error responses
+func (h *Handler) handleAuthError(w http.ResponseWriter, r *http.Request, err error) {
+	errMsg := err.Error()
+
+	var errCode S3ErrorCode
+	switch {
+	case strings.Contains(errMsg, "missing authorization header"):
+		errCode = ErrCodeMissingSecurityHeader
+	case strings.Contains(errMsg, "invalid access key"):
+		errCode = ErrCodeInvalidAccessKeyId
+	case strings.Contains(errMsg, "request time too skewed"):
+		errCode = ErrCodeRequestTimeTooSkewed
+	case strings.Contains(errMsg, "signature does not match"):
+		errCode = ErrCodeSignatureDoesNotMatch
+	default:
+		errCode = ErrCodeAccessDenied
+	}
+
+	WriteErrorResponse(w, errCode, r.URL.Path)
 }
