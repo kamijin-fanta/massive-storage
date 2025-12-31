@@ -98,3 +98,41 @@ type CompleteMultipartUploadResult struct {
 	Key      string   `xml:"Key"`
 	ETag     string   `xml:"ETag"`
 }
+
+// DeleteRequest is the XML request for DeleteObjects
+type DeleteRequest struct {
+	XMLName xml.Name         `xml:"Delete"`
+	Xmlns   string           `xml:"xmlns,attr,omitempty"`
+	Quiet   bool             `xml:"Quiet"`
+	Objects []ObjectToDelete `xml:"Object"`
+}
+
+// ObjectToDelete represents an object to delete in DeleteObjects request
+type ObjectToDelete struct {
+	Key       string `xml:"Key"`
+	VersionId string `xml:"VersionId,omitempty"`
+}
+
+// DeleteResult is the XML response for DeleteObjects
+type DeleteResult struct {
+	XMLName xml.Name        `xml:"DeleteResult"`
+	Xmlns   string          `xml:"xmlns,attr"`
+	Deleted []DeletedObject `xml:"Deleted,omitempty"`
+	Error   []DeleteError   `xml:"Error,omitempty"`
+}
+
+// DeletedObject represents a successfully deleted object
+type DeletedObject struct {
+	Key                   string `xml:"Key"`
+	VersionId             string `xml:"VersionId,omitempty"`
+	DeleteMarker          bool   `xml:"DeleteMarker,omitempty"`
+	DeleteMarkerVersionId string `xml:"DeleteMarkerVersionId,omitempty"`
+}
+
+// DeleteError represents an error during deletion
+type DeleteError struct {
+	Key       string `xml:"Key"`
+	VersionId string `xml:"VersionId,omitempty"`
+	Code      string `xml:"Code"`
+	Message   string `xml:"Message"`
+}

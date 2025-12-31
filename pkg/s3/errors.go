@@ -154,6 +154,13 @@ var (
 		Message:    "The request is invalid",
 		HTTPStatus: http.StatusBadRequest,
 	}
+
+	// ErrCodeMalformedXML - malformed XML in request body
+	ErrCodeMalformedXML = S3ErrorCode{
+		Code:       "MalformedXML",
+		Message:    "The XML you provided was not well-formed or did not validate against our published schema",
+		HTTPStatus: http.StatusBadRequest,
+	}
 )
 
 // WriteErrorResponse writes an S3-compatible error response

@@ -127,6 +127,18 @@ func (h *Handler) handleListBuckets(w http.ResponseWriter, r *http.Request) {
 
 // handleBucketOperation handles bucket-level operations
 func (h *Handler) handleBucketOperation(w http.ResponseWriter, r *http.Request, bucket string) {
+	query := r.URL.Query()
+
+	// Check for DeleteObjects operation
+	if _, hasDelete := query["delete"]; hasDelete {
+		if r.Method == http.MethodPost {
+			h.handleDeleteObjects(w, r, bucket)
+			return
+		}
+		WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket)
+		return
+	}
+
 	switch r.Method {
 	case http.MethodHead:
 		// HeadBucket
@@ -566,6 +578,104 @@ func (h *Handler) handleDeleteObject(w http.ResponseWriter, r *http.Request, buc
 	}
 
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleDeleteObjects handles POST /{bucket}?delete
+func (h *Handler) handleDeleteObjects(w http.ResponseWriter, r *http.Request, bucket string) {
+	// Check if bucket exists
+	exists, err := h.storage.BucketExists(bucket)
+	if err != nil {
+		WriteErrorResponse(w, ErrCodeInternalError, "/"+bucket)
+		return
+	}
+	if !exists {
+		WriteErrorResponse(w, ErrCodeNoSuchBucket, "/"+bucket)
+		return
+	}
+
+	// Parse XML request body
+	var req DeleteRequest
+	if err := xml.NewDecoder(r.Body).Decode(&req); err != nil {
+		WriteErrorResponse(w, ErrCodeMalformedXML, "/"+bucket)
+		return
+	}
+
+	// Validate request
+	if len(req.Objects) == 0 {
+		WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket)
+		return
+	}
+
+	// AWS S3 limits to 1000 objects per request
+	if len(req.Objects) > 1000 {
+		WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket)
+		return
+	}
+
+	// Process deletions
+	var deleted []DeletedObject
+	var errors []DeleteError
+
+	for _, obj := range req.Objects {
+		// Validate key
+		if obj.Key == "" {
+			errors = append(errors, DeleteError{
+				Key:     obj.Key,
+				Code:    "InvalidArgument",
+				Message: "Object key cannot be empty",
+			})
+			continue
+		}
+
+		// Attempt to delete the object
+		err := h.storage.DeleteObject(bucket, obj.Key)
+
+		if err != nil {
+			// Convert storage error to S3 error
+			errCode := ConvertStorageError(err)
+
+			// S3 spec: NoSuchKey is not an error in DeleteObjects
+			// It's treated as a successful deletion
+			if errCode.Code == "NoSuchKey" {
+				deleted = append(deleted, DeletedObject{
+					Key:       obj.Key,
+					VersionId: obj.VersionId,
+				})
+			} else {
+				errors = append(errors, DeleteError{
+					Key:       obj.Key,
+					VersionId: obj.VersionId,
+					Code:      errCode.Code,
+					Message:   errCode.Message,
+				})
+			}
+		} else {
+			// Successfully deleted
+			deleted = append(deleted, DeletedObject{
+				Key:       obj.Key,
+				VersionId: obj.VersionId,
+			})
+		}
+	}
+
+	// Prepare response based on Quiet mode
+	result := DeleteResult{
+		Xmlns: "http://s3.amazonaws.com/doc/2006-03-01/",
+	}
+
+	if req.Quiet {
+		// Quiet mode: only return errors
+		result.Error = errors
+	} else {
+		// Verbose mode: return both deleted and errors
+		result.Deleted = deleted
+		result.Error = errors
+	}
+
+	// Return response
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusOK)
+	xml.NewEncoder(w).Encode(result)
 }
 
 // verifySignature verifies the AWS Signature V4 of the request

@@ -3,6 +3,7 @@ package s3
 import (
 	"bytes"
 	"encoding/xml"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1106,5 +1107,330 @@ func TestUploadPartNonexistentBucket(t *testing.T) {
 
 	if errorResp.Code != "NoSuchBucket" {
 		t.Errorf("Expected error code 'NoSuchBucket', got %q", errorResp.Code)
+	}
+}
+
+// DeleteObjects Tests
+
+func TestDeleteObjects(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	// Create bucket and objects
+	handler.storage.CreateBucket("test-bucket")
+	handler.storage.PutObject("test-bucket", "object1.txt", strings.NewReader("test1"), storage.ObjectMetadata{})
+	handler.storage.PutObject("test-bucket", "object2.txt", strings.NewReader("test2"), storage.ObjectMetadata{})
+
+	// Delete multiple objects
+	requestBody := `<?xml version="1.0" encoding="UTF-8"?>
+<Delete>
+    <Quiet>false</Quiet>
+    <Object><Key>object1.txt</Key></Object>
+    <Object><Key>object2.txt</Key></Object>
+</Delete>`
+
+	req := httptest.NewRequest(http.MethodPost, "/test-bucket?delete", strings.NewReader(requestBody))
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("Expected status 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var result DeleteResult
+	if err := xml.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatalf("Failed to parse response: %v", err)
+	}
+
+	if len(result.Deleted) != 2 {
+		t.Errorf("Expected 2 deleted objects, got %d", len(result.Deleted))
+	}
+
+	if len(result.Error) != 0 {
+		t.Errorf("Expected 0 errors, got %d", len(result.Error))
+	}
+
+	// Verify objects are deleted
+	_, err := handler.storage.HeadObject("test-bucket", "object1.txt")
+	if err == nil {
+		t.Error("object1.txt should have been deleted")
+	}
+
+	_, err = handler.storage.HeadObject("test-bucket", "object2.txt")
+	if err == nil {
+		t.Error("object2.txt should have been deleted")
+	}
+}
+
+func TestDeleteObjectsQuietMode(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	// Create bucket and one object
+	handler.storage.CreateBucket("test-bucket")
+	handler.storage.PutObject("test-bucket", "object1.txt", strings.NewReader("test"), storage.ObjectMetadata{})
+
+	// Delete with quiet mode - one exists, one doesn't
+	requestBody := `<?xml version="1.0" encoding="UTF-8"?>
+<Delete>
+    <Quiet>true</Quiet>
+    <Object><Key>object1.txt</Key></Object>
+    <Object><Key>nonexistent.txt</Key></Object>
+</Delete>`
+
+	req := httptest.NewRequest(http.MethodPost, "/test-bucket?delete", strings.NewReader(requestBody))
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("Expected status 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var result DeleteResult
+	if err := xml.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatalf("Failed to parse response: %v", err)
+	}
+
+	// In quiet mode, successful deletions are not returned
+	if len(result.Deleted) != 0 {
+		t.Errorf("Expected 0 deleted in quiet mode, got %d", len(result.Deleted))
+	}
+
+	// NoSuchKey is treated as success, so no errors expected
+	if len(result.Error) != 0 {
+		t.Errorf("Expected 0 errors, got %d", len(result.Error))
+	}
+}
+
+func TestDeleteObjectsNonexistent(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	// Create bucket but no objects
+	handler.storage.CreateBucket("test-bucket")
+
+	// Delete non-existent object - should be treated as success
+	requestBody := `<?xml version="1.0" encoding="UTF-8"?>
+<Delete>
+    <Object><Key>nonexistent.txt</Key></Object>
+</Delete>`
+
+	req := httptest.NewRequest(http.MethodPost, "/test-bucket?delete", strings.NewReader(requestBody))
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("Expected status 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var result DeleteResult
+	if err := xml.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatalf("Failed to parse response: %v", err)
+	}
+
+	// NoSuchKey is treated as success
+	if len(result.Deleted) != 1 {
+		t.Errorf("Expected 1 deleted (NoSuchKey is success), got %d", len(result.Deleted))
+	}
+
+	if len(result.Error) != 0 {
+		t.Errorf("Expected 0 errors, got %d", len(result.Error))
+	}
+}
+
+func TestDeleteObjectsNoSuchBucket(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	// Don't create bucket
+
+	requestBody := `<?xml version="1.0" encoding="UTF-8"?>
+<Delete>
+    <Object><Key>object.txt</Key></Object>
+</Delete>`
+
+	req := httptest.NewRequest(http.MethodPost, "/nonexistent-bucket?delete", strings.NewReader(requestBody))
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusNotFound {
+		t.Errorf("Expected status 404, got %d", w.Code)
+	}
+
+	var errResp ErrorResponse
+	if err := xml.Unmarshal(w.Body.Bytes(), &errResp); err != nil {
+		t.Fatalf("Failed to parse error response: %v", err)
+	}
+
+	if errResp.Code != "NoSuchBucket" {
+		t.Errorf("Expected error code NoSuchBucket, got %s", errResp.Code)
+	}
+}
+
+func TestDeleteObjectsEmptyList(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	handler.storage.CreateBucket("test-bucket")
+
+	// Empty object list
+	requestBody := `<?xml version="1.0" encoding="UTF-8"?>
+<Delete></Delete>`
+
+	req := httptest.NewRequest(http.MethodPost, "/test-bucket?delete", strings.NewReader(requestBody))
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("Expected status 400, got %d", w.Code)
+	}
+
+	var errResp ErrorResponse
+	if err := xml.Unmarshal(w.Body.Bytes(), &errResp); err != nil {
+		t.Fatalf("Failed to parse error response: %v", err)
+	}
+
+	if errResp.Code != "InvalidArgument" {
+		t.Errorf("Expected error code InvalidArgument, got %s", errResp.Code)
+	}
+}
+
+func TestDeleteObjectsMalformedXML(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	handler.storage.CreateBucket("test-bucket")
+
+	// Malformed XML
+	requestBody := `<Delete><Object><Key>test</Key></Delete>`
+
+	req := httptest.NewRequest(http.MethodPost, "/test-bucket?delete", strings.NewReader(requestBody))
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("Expected status 400, got %d", w.Code)
+	}
+
+	var errResp ErrorResponse
+	if err := xml.Unmarshal(w.Body.Bytes(), &errResp); err != nil {
+		t.Fatalf("Failed to parse error response: %v", err)
+	}
+
+	if errResp.Code != "MalformedXML" {
+		t.Errorf("Expected error code MalformedXML, got %s", errResp.Code)
+	}
+}
+
+func TestDeleteObjectsTooMany(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	handler.storage.CreateBucket("test-bucket")
+
+	// Create request with > 1000 objects
+	var requestBody bytes.Buffer
+	requestBody.WriteString(`<?xml version="1.0" encoding="UTF-8"?><Delete>`)
+	for i := 0; i < 1001; i++ {
+		requestBody.WriteString("<Object><Key>object")
+		requestBody.WriteString(fmt.Sprintf("%d", i))
+		requestBody.WriteString(".txt</Key></Object>")
+	}
+	requestBody.WriteString("</Delete>")
+
+	req := httptest.NewRequest(http.MethodPost, "/test-bucket?delete", &requestBody)
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("Expected status 400 for >1000 objects, got %d", w.Code)
+	}
+
+	var errResp ErrorResponse
+	if err := xml.Unmarshal(w.Body.Bytes(), &errResp); err != nil {
+		t.Fatalf("Failed to parse error response: %v", err)
+	}
+
+	if errResp.Code != "InvalidArgument" {
+		t.Errorf("Expected error code InvalidArgument, got %s", errResp.Code)
+	}
+}
+
+func TestDeleteObjectsWithNamespace(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	// Create bucket and objects
+	handler.storage.CreateBucket("test-bucket")
+	handler.storage.PutObject("test-bucket", "object1.txt", strings.NewReader("test1"), storage.ObjectMetadata{})
+
+	// Delete with xmlns attribute (AWS SDK sends this)
+	requestBody := `<?xml version="1.0" encoding="UTF-8"?>
+<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+    <Object><Key>object1.txt</Key></Object>
+</Delete>`
+
+	req := httptest.NewRequest(http.MethodPost, "/test-bucket?delete", strings.NewReader(requestBody))
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("Expected status 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var result DeleteResult
+	if err := xml.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatalf("Failed to parse response: %v", err)
+	}
+
+	if len(result.Deleted) != 1 {
+		t.Errorf("Expected 1 deleted object, got %d", len(result.Deleted))
+	}
+}
+
+func TestDeleteObjectsMixedSuccessAndErrors(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	// Create bucket and one object
+	handler.storage.CreateBucket("test-bucket")
+	handler.storage.PutObject("test-bucket", "exists.txt", strings.NewReader("test"), storage.ObjectMetadata{})
+
+	// Mix of existing and non-existing objects
+	requestBody := `<?xml version="1.0" encoding="UTF-8"?>
+<Delete>
+    <Object><Key>exists.txt</Key></Object>
+    <Object><Key>not-exists.txt</Key></Object>
+</Delete>`
+
+	req := httptest.NewRequest(http.MethodPost, "/test-bucket?delete", strings.NewReader(requestBody))
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("Expected status 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var result DeleteResult
+	if err := xml.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatalf("Failed to parse response: %v", err)
+	}
+
+	// Both should be treated as successfully deleted (NoSuchKey is success)
+	if len(result.Deleted) != 2 {
+		t.Errorf("Expected 2 deleted objects, got %d", len(result.Deleted))
+	}
+
+	if len(result.Error) != 0 {
+		t.Errorf("Expected 0 errors, got %d", len(result.Error))
 	}
 }

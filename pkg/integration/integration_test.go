@@ -17,6 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/minio/minio-go/v7"
 	miniocreds "github.com/minio/minio-go/v7/pkg/credentials"
 
@@ -1277,5 +1278,259 @@ func TestChecksumWithAWSSDK(t *testing.T) {
 		if err == nil {
 			t.Error("Expected object to not exist after failed checksum validation")
 		}
+	})
+}
+
+// TestDeleteObjectsIntegration tests DeleteObjects API with AWS SDK v2
+func TestDeleteObjectsIntegration(t *testing.T) {
+	ts := setupTestServer(t)
+	defer ts.cleanup()
+
+	ctx := context.Background()
+	bucketName := "delete-objects-test"
+
+	// Create AWS SDK v2 client
+	client := s3.New(s3.Options{
+		BaseEndpoint: aws.String("http://" + ts.endpoint),
+		Region:       "us-east-1",
+		Credentials:  credentials.NewStaticCredentialsProvider("test", "test", ""),
+		UsePathStyle: true,
+	})
+
+	// Create bucket
+	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{
+		Bucket: aws.String(bucketName),
+	})
+	if err != nil {
+		t.Fatalf("Failed to create bucket: %v", err)
+	}
+
+	t.Run("Delete multiple objects", func(t *testing.T) {
+		// Put some test objects
+		for i := 1; i <= 5; i++ {
+			key := fmt.Sprintf("object%d.txt", i)
+			_, err := client.PutObject(ctx, &s3.PutObjectInput{
+				Bucket: aws.String(bucketName),
+				Key:    aws.String(key),
+				Body:   bytes.NewReader([]byte(fmt.Sprintf("content%d", i))),
+			})
+			if err != nil {
+				t.Fatalf("Failed to put object %s: %v", key, err)
+			}
+		}
+
+		// Delete multiple objects using DeleteObjects
+		deleteInput := &s3.DeleteObjectsInput{
+			Bucket: aws.String(bucketName),
+			Delete: &s3types.Delete{
+				Objects: []s3types.ObjectIdentifier{
+					{Key: aws.String("object1.txt")},
+					{Key: aws.String("object2.txt")},
+					{Key: aws.String("object3.txt")},
+				},
+				Quiet: aws.Bool(false),
+			},
+		}
+
+		result, err := client.DeleteObjects(ctx, deleteInput)
+		if err != nil {
+			t.Fatalf("DeleteObjects failed: %v", err)
+		}
+
+		// Verify 3 objects were deleted
+		if len(result.Deleted) != 3 {
+			t.Errorf("Expected 3 deleted objects, got %d", len(result.Deleted))
+		}
+
+		if len(result.Errors) != 0 {
+			t.Errorf("Expected 0 errors, got %d", len(result.Errors))
+		}
+
+		// Verify objects were actually deleted
+		for i := 1; i <= 3; i++ {
+			key := fmt.Sprintf("object%d.txt", i)
+			_, err := client.HeadObject(ctx, &s3.HeadObjectInput{
+				Bucket: aws.String(bucketName),
+				Key:    aws.String(key),
+			})
+			if err == nil {
+				t.Errorf("Object %s should have been deleted", key)
+			}
+		}
+
+		// Verify remaining objects still exist
+		for i := 4; i <= 5; i++ {
+			key := fmt.Sprintf("object%d.txt", i)
+			_, err := client.HeadObject(ctx, &s3.HeadObjectInput{
+				Bucket: aws.String(bucketName),
+				Key:    aws.String(key),
+			})
+			if err != nil {
+				t.Errorf("Object %s should still exist: %v", key, err)
+			}
+		}
+	})
+
+	t.Run("Delete non-existent objects (treated as success)", func(t *testing.T) {
+		deleteInput := &s3.DeleteObjectsInput{
+			Bucket: aws.String(bucketName),
+			Delete: &s3types.Delete{
+				Objects: []s3types.ObjectIdentifier{
+					{Key: aws.String("nonexistent1.txt")},
+					{Key: aws.String("nonexistent2.txt")},
+				},
+				Quiet: aws.Bool(false),
+			},
+		}
+
+		result, err := client.DeleteObjects(ctx, deleteInput)
+		if err != nil {
+			t.Fatalf("DeleteObjects failed: %v", err)
+		}
+
+		// NoSuchKey is treated as success in DeleteObjects
+		if len(result.Deleted) != 2 {
+			t.Errorf("Expected 2 deleted (NoSuchKey is success), got %d", len(result.Deleted))
+		}
+
+		if len(result.Errors) != 0 {
+			t.Errorf("Expected 0 errors, got %d", len(result.Errors))
+		}
+	})
+
+	t.Run("Delete with quiet mode", func(t *testing.T) {
+		// Put a test object
+		_, err := client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String("quiet-test.txt"),
+			Body:   bytes.NewReader([]byte("test")),
+		})
+		if err != nil {
+			t.Fatalf("Failed to put object: %v", err)
+		}
+
+		// Delete with quiet mode
+		deleteInput := &s3.DeleteObjectsInput{
+			Bucket: aws.String(bucketName),
+			Delete: &s3types.Delete{
+				Objects: []s3types.ObjectIdentifier{
+					{Key: aws.String("quiet-test.txt")},
+					{Key: aws.String("another-nonexistent.txt")},
+				},
+				Quiet: aws.Bool(true),
+			},
+		}
+
+		result, err := client.DeleteObjects(ctx, deleteInput)
+		if err != nil {
+			t.Fatalf("DeleteObjects failed: %v", err)
+		}
+
+		// In quiet mode, successful deletions are not returned
+		if len(result.Deleted) != 0 {
+			t.Errorf("Expected 0 deleted in quiet mode, got %d", len(result.Deleted))
+		}
+
+		// No errors expected (NoSuchKey is success)
+		if len(result.Errors) != 0 {
+			t.Errorf("Expected 0 errors, got %d", len(result.Errors))
+		}
+	})
+
+	t.Run("Delete mixed existing and non-existing objects", func(t *testing.T) {
+		// Put one object
+		_, err := client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String("exists.txt"),
+			Body:   bytes.NewReader([]byte("exists")),
+		})
+		if err != nil {
+			t.Fatalf("Failed to put object: %v", err)
+		}
+
+		// Delete mix of existing and non-existing
+		deleteInput := &s3.DeleteObjectsInput{
+			Bucket: aws.String(bucketName),
+			Delete: &s3types.Delete{
+				Objects: []s3types.ObjectIdentifier{
+					{Key: aws.String("exists.txt")},
+					{Key: aws.String("not-exists.txt")},
+				},
+				Quiet: aws.Bool(false),
+			},
+		}
+
+		result, err := client.DeleteObjects(ctx, deleteInput)
+		if err != nil {
+			t.Fatalf("DeleteObjects failed: %v", err)
+		}
+
+		// Both should be in deleted list (NoSuchKey is success)
+		if len(result.Deleted) != 2 {
+			t.Errorf("Expected 2 deleted, got %d", len(result.Deleted))
+		}
+
+		if len(result.Errors) != 0 {
+			t.Errorf("Expected 0 errors, got %d", len(result.Errors))
+		}
+	})
+
+	t.Run("Delete large batch of objects", func(t *testing.T) {
+		// Create 50 objects
+		var objectIdentifiers []s3types.ObjectIdentifier
+		for i := 0; i < 50; i++ {
+			key := fmt.Sprintf("batch/object-%d.txt", i)
+			_, err := client.PutObject(ctx, &s3.PutObjectInput{
+				Bucket: aws.String(bucketName),
+				Key:    aws.String(key),
+				Body:   bytes.NewReader([]byte(fmt.Sprintf("content-%d", i))),
+			})
+			if err != nil {
+				t.Fatalf("Failed to put object %s: %v", key, err)
+			}
+			objectIdentifiers = append(objectIdentifiers, s3types.ObjectIdentifier{
+				Key: aws.String(key),
+			})
+		}
+
+		// Delete all 50 objects
+		deleteInput := &s3.DeleteObjectsInput{
+			Bucket: aws.String(bucketName),
+			Delete: &s3types.Delete{
+				Objects: objectIdentifiers,
+				Quiet:   aws.Bool(false),
+			},
+		}
+
+		result, err := client.DeleteObjects(ctx, deleteInput)
+		if err != nil {
+			t.Fatalf("DeleteObjects failed: %v", err)
+		}
+
+		if len(result.Deleted) != 50 {
+			t.Errorf("Expected 50 deleted objects, got %d", len(result.Deleted))
+		}
+
+		if len(result.Errors) != 0 {
+			t.Errorf("Expected 0 errors, got %d", len(result.Errors))
+		}
+
+		// Verify all were deleted
+		listResult, err := client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+			Bucket: aws.String(bucketName),
+			Prefix: aws.String("batch/"),
+		})
+		if err != nil {
+			t.Fatalf("ListObjectsV2 failed: %v", err)
+		}
+
+		if *listResult.KeyCount != 0 {
+			t.Errorf("Expected 0 objects remaining in batch/, got %d", *listResult.KeyCount)
+		}
+	})
+
+	// Cleanup bucket
+	client.DeleteBucket(ctx, &s3.DeleteBucketInput{
+		Bucket: aws.String(bucketName),
 	})
 }
