@@ -423,6 +423,8 @@ func (h *Handler) handleObjectOperation(w http.ResponseWriter, r *http.Request, 
 
 // handleHeadObject handles HEAD /{bucket}/{key}
 func (h *Handler) handleHeadObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
+	rangeHeader := r.Header.Get("Range")
+
 	metadata, err := h.storage.HeadObject(bucket, key)
 	if err != nil {
 		errCode := ConvertStorageError(err)
@@ -431,9 +433,9 @@ func (h *Handler) handleHeadObject(w http.ResponseWriter, r *http.Request, bucke
 	}
 
 	w.Header().Set("Content-Type", metadata.ContentType)
-	w.Header().Set("Content-Length", strconv.FormatInt(metadata.Size, 10))
 	w.Header().Set("ETag", fmt.Sprintf(`"%s"`, metadata.ETag))
 	w.Header().Set("Last-Modified", metadata.LastModified.UTC().Format(http.TimeFormat))
+	w.Header().Set("Accept-Ranges", "bytes")
 
 	// Add checksum headers if available
 	if metadata.Checksums != nil {
@@ -447,12 +449,84 @@ func (h *Handler) handleHeadObject(w http.ResponseWriter, r *http.Request, bucke
 		w.Header().Set("x-amz-meta-"+k, v)
 	}
 
-	w.WriteHeader(http.StatusOK)
+	// Handle Range header
+	if rangeHeader != "" {
+		start, end, err := ParseRange(rangeHeader, metadata.Size)
+		if err != nil {
+			if err == ErrRangeNotSatisfiable {
+				w.Header().Set("Content-Range", FormatContentRange(0, 0, metadata.Size))
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		contentLength := end - start + 1
+		w.Header().Set("Content-Length", strconv.FormatInt(contentLength, 10))
+		w.Header().Set("Content-Range", FormatContentRange(start, end, metadata.Size))
+		w.WriteHeader(http.StatusPartialContent)
+	} else {
+		w.Header().Set("Content-Length", strconv.FormatInt(metadata.Size, 10))
+		w.WriteHeader(http.StatusOK)
+	}
 }
 
 // handleGetObject handles GET /{bucket}/{key}
 func (h *Handler) handleGetObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
-	reader, metadata, err := h.storage.GetObject(bucket, key)
+	// Get Range and If-Range headers
+	rangeHeader := r.Header.Get("Range")
+	ifRange := r.Header.Get("If-Range")
+
+	// First get object metadata to check size
+	metadata, err := h.storage.HeadObject(bucket, key)
+	if err != nil {
+		errCode := ConvertStorageError(err)
+		WriteErrorResponse(w, errCode, "/"+bucket+"/"+key)
+		return
+	}
+
+	var rangeInfo *storage.RangeInfo
+	useRange := false
+
+	// Process Range request
+	if rangeHeader != "" {
+		// If If-Range is specified, check condition
+		if ifRange != "" {
+			// Check ETag or Last-Modified
+			ifRangeValid := false
+			if strings.HasPrefix(ifRange, `"`) {
+				// ETag comparison
+				ifRangeValid = (ifRange == fmt.Sprintf(`"%s"`, metadata.ETag))
+			} else {
+				// Last-Modified comparison (simplified)
+				// TODO: Implement strict time comparison
+				ifRangeValid = true
+			}
+
+			if !ifRangeValid {
+				// If-Range doesn't match, ignore Range and return full object
+				rangeHeader = ""
+			}
+		}
+
+		if rangeHeader != "" {
+			start, end, err := ParseRange(rangeHeader, metadata.Size)
+			if err != nil {
+				if err == ErrRangeNotSatisfiable {
+					w.Header().Set("Content-Range", FormatContentRange(0, 0, metadata.Size))
+					WriteErrorResponse(w, ErrCodeInvalidRange, "/"+bucket+"/"+key)
+					return
+				}
+				WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket+"/"+key)
+				return
+			}
+			rangeInfo = &storage.RangeInfo{Start: start, End: end}
+			useRange = true
+		}
+	}
+
+	// Get object (with range if specified)
+	reader, objMetadata, err := h.storage.GetObjectRange(bucket, key, rangeInfo)
 	if err != nil {
 		errCode := ConvertStorageError(err)
 		WriteErrorResponse(w, errCode, "/"+bucket+"/"+key)
@@ -460,24 +534,36 @@ func (h *Handler) handleGetObject(w http.ResponseWriter, r *http.Request, bucket
 	}
 	defer reader.Close()
 
-	w.Header().Set("Content-Type", metadata.ContentType)
-	w.Header().Set("Content-Length", strconv.FormatInt(metadata.Size, 10))
-	w.Header().Set("ETag", fmt.Sprintf(`"%s"`, metadata.ETag))
-	w.Header().Set("Last-Modified", metadata.LastModified.UTC().Format(http.TimeFormat))
+	// Set response headers
+	w.Header().Set("Content-Type", objMetadata.ContentType)
+	w.Header().Set("ETag", fmt.Sprintf(`"%s"`, objMetadata.ETag))
+	w.Header().Set("Last-Modified", objMetadata.LastModified.UTC().Format(http.TimeFormat))
+	w.Header().Set("Accept-Ranges", "bytes")
 
 	// Add checksum headers if available
-	if metadata.Checksums != nil {
-		if metadata.Checksums.CRC64NVME != "" {
-			w.Header().Set("x-amz-checksum-crc64nvme", metadata.Checksums.CRC64NVME)
+	if objMetadata.Checksums != nil {
+		if objMetadata.Checksums.CRC64NVME != "" {
+			w.Header().Set("x-amz-checksum-crc64nvme", objMetadata.Checksums.CRC64NVME)
 		}
 	}
 
 	// Add custom metadata headers
-	for k, v := range metadata.CustomMetadata {
+	for k, v := range objMetadata.CustomMetadata {
 		w.Header().Set("x-amz-meta-"+k, v)
 	}
 
-	w.WriteHeader(http.StatusOK)
+	if useRange {
+		// Partial Content response
+		contentLength := rangeInfo.End - rangeInfo.Start + 1
+		w.Header().Set("Content-Length", strconv.FormatInt(contentLength, 10))
+		w.Header().Set("Content-Range", FormatContentRange(rangeInfo.Start, rangeInfo.End, objMetadata.Size))
+		w.WriteHeader(http.StatusPartialContent)
+	} else {
+		// Full object response
+		w.Header().Set("Content-Length", strconv.FormatInt(objMetadata.Size, 10))
+		w.WriteHeader(http.StatusOK)
+	}
+
 	io.Copy(w, reader)
 }
 

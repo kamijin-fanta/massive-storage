@@ -433,6 +433,73 @@ func (fs *LocalFS) GetObject(bucket, key string) (io.ReadCloser, *ObjectMetadata
 	return file, metadata, nil
 }
 
+// rangeReadCloser combines io.LimitReader with Close
+type rangeReadCloser struct {
+	io.Reader
+	io.Closer
+}
+
+// GetObjectRange retrieves a partial object content
+// If rangeInfo is nil, returns the entire object (same as GetObject)
+func (fs *LocalFS) GetObjectRange(bucket, key string, rangeInfo *RangeInfo) (io.ReadCloser, *ObjectMetadata, error) {
+	if err := validateBucketName(bucket); err != nil {
+		return nil, nil, err
+	}
+	if err := validateObjectKey(key); err != nil {
+		return nil, nil, err
+	}
+
+	// Check if bucket exists first
+	exists, err := fs.BucketExists(bucket)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !exists {
+		return nil, nil, storageerrors.ErrBucketNotFound
+	}
+
+	// Load metadata first
+	metadata, err := fs.loadMetadata(bucket, key)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	objectPath := fs.getObjectPath(bucket, key)
+	file, err := os.Open(objectPath)
+	if os.IsNotExist(err) {
+		return nil, nil, storageerrors.ErrObjectNotFound
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to open object: %w", err)
+	}
+
+	// If no range specified, return entire object
+	if rangeInfo == nil {
+		return file, metadata, nil
+	}
+
+	// Validate range
+	if rangeInfo.Start < 0 || rangeInfo.End >= metadata.Size || rangeInfo.Start > rangeInfo.End {
+		file.Close()
+		return nil, nil, storageerrors.ErrInvalidRange
+	}
+
+	// Seek to start position
+	if _, err := file.Seek(rangeInfo.Start, io.SeekStart); err != nil {
+		file.Close()
+		return nil, nil, fmt.Errorf("failed to seek: %w", err)
+	}
+
+	// Create limited reader for the range
+	rangeSize := rangeInfo.End - rangeInfo.Start + 1
+	limitedReader := io.LimitReader(file, rangeSize)
+
+	return &rangeReadCloser{
+		Reader: limitedReader,
+		Closer: file,
+	}, metadata, nil
+}
+
 // HeadObject retrieves object metadata without the data
 func (fs *LocalFS) HeadObject(bucket, key string) (*ObjectMetadata, error) {
 	if err := validateBucketName(bucket); err != nil {

@@ -925,3 +925,133 @@ func TestListParts(t *testing.T) {
 		t.Fatalf("Failed to abort second multipart upload: %v", err)
 	}
 }
+
+func TestGetObjectRange(t *testing.T) {
+	fs, _ := NewLocalFS(t.TempDir())
+	fs.CreateBucket("test-bucket")
+
+	// Create test object
+	testData := []byte("0123456789abcdefghijklmnopqrstuvwxyz")
+	data := bytes.NewReader(testData)
+	err := fs.PutObject("test-bucket", "test-key", data, ObjectMetadata{
+		ContentType: "text/plain",
+	})
+	if err != nil {
+		t.Fatalf("Failed to put object: %v", err)
+	}
+
+	tests := []struct {
+		name      string
+		rangeInfo *RangeInfo
+		wantData  string
+		wantErr   error
+	}{
+		{
+			name:      "nil range - full object",
+			rangeInfo: nil,
+			wantData:  string(testData),
+			wantErr:   nil,
+		},
+		{
+			name: "first 10 bytes",
+			rangeInfo: &RangeInfo{
+				Start: 0,
+				End:   9,
+			},
+			wantData: "0123456789",
+			wantErr:  nil,
+		},
+		{
+			name: "middle 10 bytes",
+			rangeInfo: &RangeInfo{
+				Start: 10,
+				End:   19,
+			},
+			wantData: "abcdefghij",
+			wantErr:  nil,
+		},
+		{
+			name: "last 10 bytes",
+			rangeInfo: &RangeInfo{
+				Start: int64(len(testData) - 10),
+				End:   int64(len(testData) - 1),
+			},
+			wantData: "qrstuvwxyz",
+			wantErr:  nil,
+		},
+		{
+			name: "single byte",
+			rangeInfo: &RangeInfo{
+				Start: 5,
+				End:   5,
+			},
+			wantData: "5",
+			wantErr:  nil,
+		},
+		{
+			name: "invalid range - start > end",
+			rangeInfo: &RangeInfo{
+				Start: 20,
+				End:   10,
+			},
+			wantErr: storageerrors.ErrInvalidRange,
+		},
+		{
+			name: "invalid range - negative start",
+			rangeInfo: &RangeInfo{
+				Start: -1,
+				End:   10,
+			},
+			wantErr: storageerrors.ErrInvalidRange,
+		},
+		{
+			name: "invalid range - end beyond file size",
+			rangeInfo: &RangeInfo{
+				Start: 0,
+				End:   int64(len(testData)),
+			},
+			wantErr: storageerrors.ErrInvalidRange,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reader, metadata, err := fs.GetObjectRange("test-bucket", "test-key", tt.rangeInfo)
+
+			if tt.wantErr != nil {
+				if err != tt.wantErr {
+					t.Errorf("GetObjectRange() error = %v, want %v", err, tt.wantErr)
+				}
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("GetObjectRange() unexpected error: %v", err)
+			}
+			defer reader.Close()
+
+			if metadata.Size != int64(len(testData)) {
+				t.Errorf("metadata.Size = %v, want %v", metadata.Size, len(testData))
+			}
+
+			got, err := io.ReadAll(reader)
+			if err != nil {
+				t.Fatalf("Failed to read object: %v", err)
+			}
+
+			if string(got) != tt.wantData {
+				t.Errorf("GetObjectRange() data = %q, want %q", string(got), tt.wantData)
+			}
+		})
+	}
+}
+
+func TestGetObjectRangeNonExistent(t *testing.T) {
+	fs, _ := NewLocalFS(t.TempDir())
+	fs.CreateBucket("test-bucket")
+
+	_, _, err := fs.GetObjectRange("test-bucket", "non-existent", &RangeInfo{Start: 0, End: 10})
+	if err != storageerrors.ErrObjectNotFound {
+		t.Errorf("Expected ErrObjectNotFound, got %v", err)
+	}
+}

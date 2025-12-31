@@ -168,6 +168,13 @@ var (
 		Message:    "A header you provided implies functionality that is not implemented",
 		HTTPStatus: http.StatusNotImplemented,
 	}
+
+	// ErrCodeInvalidRange - requested range is not satisfiable
+	ErrCodeInvalidRange = S3ErrorCode{
+		Code:       "InvalidRange",
+		Message:    "The requested range is not satisfiable",
+		HTTPStatus: http.StatusRequestedRangeNotSatisfiable,
+	}
 )
 
 // WriteErrorResponse writes an S3-compatible error response
@@ -211,6 +218,8 @@ func ConvertStorageError(err error) S3ErrorCode {
 		return ErrCodeEntityTooSmall
 	case errors.ErrInvalidRequest:
 		return ErrCodeInvalidRequest
+	case errors.ErrInvalidRange:
+		return ErrCodeInvalidRange
 	default:
 		return ErrCodeInternalError
 	}

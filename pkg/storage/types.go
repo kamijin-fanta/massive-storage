@@ -78,6 +78,12 @@ type CompletedPart struct {
 	ETag       string `json:"etag"`
 }
 
+// RangeInfo represents a byte range for partial content
+type RangeInfo struct {
+	Start int64 // 開始位置（0-based）
+	End   int64 // 終了位置（inclusive）
+}
+
 // Storage defines the interface for object storage operations
 type Storage interface {
 	// Bucket operations
@@ -89,6 +95,7 @@ type Storage interface {
 	// Object operations
 	PutObject(bucket, key string, data io.Reader, metadata ObjectMetadata) error
 	GetObject(bucket, key string) (io.ReadCloser, *ObjectMetadata, error)
+	GetObjectRange(bucket, key string, rangeInfo *RangeInfo) (io.ReadCloser, *ObjectMetadata, error)
 	HeadObject(bucket, key string) (*ObjectMetadata, error)
 	DeleteObject(bucket, key string) error
 	ListObjects(bucket, prefix string) ([]ObjectInfo, error)

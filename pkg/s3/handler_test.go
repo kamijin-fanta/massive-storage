@@ -1704,3 +1704,281 @@ func TestMultipartUploadParameterValidation(t *testing.T) {
 	// Clean up - abort the multipart upload
 	handler.storage.AbortMultipartUpload(bucket, key, uploadID)
 }
+
+func TestRangeRequestGetObject(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+	bucket := "test-bucket"
+	key := "test-object"
+
+	// Create bucket
+	handler.storage.CreateBucket(bucket)
+
+	// Upload test object (36 bytes)
+	testData := []byte("0123456789abcdefghijklmnopqrstuvwxyz")
+	handler.storage.PutObject(bucket, key, bytes.NewReader(testData), storage.ObjectMetadata{
+		ContentType: "text/plain",
+	})
+
+	tests := []struct {
+		name               string
+		rangeHeader        string
+		expectedStatus     int
+		expectedData       string
+		expectedLength     int
+		expectedRange      string
+		expectContentRange bool
+	}{
+		{
+			name:               "no range - full object",
+			rangeHeader:        "",
+			expectedStatus:     http.StatusOK,
+			expectedData:       string(testData),
+			expectedLength:     len(testData),
+			expectContentRange: false,
+		},
+		{
+			name:               "first 10 bytes",
+			rangeHeader:        "bytes=0-9",
+			expectedStatus:     http.StatusPartialContent,
+			expectedData:       "0123456789",
+			expectedLength:     10,
+			expectedRange:      "bytes 0-9/36",
+			expectContentRange: true,
+		},
+		{
+			name:               "middle 10 bytes",
+			rangeHeader:        "bytes=10-19",
+			expectedStatus:     http.StatusPartialContent,
+			expectedData:       "abcdefghij",
+			expectedLength:     10,
+			expectedRange:      "bytes 10-19/36",
+			expectContentRange: true,
+		},
+		{
+			name:               "last 10 bytes (suffix)",
+			rangeHeader:        "bytes=-10",
+			expectedStatus:     http.StatusPartialContent,
+			expectedData:       "qrstuvwxyz",
+			expectedLength:     10,
+			expectedRange:      "bytes 26-35/36",
+			expectContentRange: true,
+		},
+		{
+			name:               "from position to end",
+			rangeHeader:        "bytes=30-",
+			expectedStatus:     http.StatusPartialContent,
+			expectedData:       "uvwxyz",
+			expectedLength:     6,
+			expectedRange:      "bytes 30-35/36",
+			expectContentRange: true,
+		},
+		{
+			name:               "invalid range - start beyond size",
+			rangeHeader:        "bytes=100-200",
+			expectedStatus:     http.StatusRequestedRangeNotSatisfiable,
+			expectedData:       "",
+			expectContentRange: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest("GET", "/"+bucket+"/"+key, nil)
+			if tt.rangeHeader != "" {
+				req.Header.Set("Range", tt.rangeHeader)
+			}
+			w := httptest.NewRecorder()
+
+			handler.ServeHTTP(w, req)
+
+			if w.Code != tt.expectedStatus {
+				t.Errorf("Expected status %d, got %d: %s", tt.expectedStatus, w.Code, w.Body.String())
+			}
+
+			if tt.expectedStatus == http.StatusOK || tt.expectedStatus == http.StatusPartialContent {
+				// Check Accept-Ranges header
+				if got := w.Header().Get("Accept-Ranges"); got != "bytes" {
+					t.Errorf("Expected Accept-Ranges: bytes, got %s", got)
+				}
+
+				// Check Content-Length
+				if got := w.Header().Get("Content-Length"); got != "" {
+					contentLength := w.Body.Len()
+					if contentLength != tt.expectedLength {
+						t.Errorf("Expected content length %d, got %d", tt.expectedLength, contentLength)
+					}
+				}
+
+				// Check Content-Range header
+				if tt.expectContentRange && tt.expectedStatus == http.StatusPartialContent {
+					if got := w.Header().Get("Content-Range"); got != tt.expectedRange {
+						t.Errorf("Expected Content-Range: %s, got %s", tt.expectedRange, got)
+					}
+				}
+
+				// Check body data
+				if tt.expectedData != "" && w.Body.String() != tt.expectedData {
+					t.Errorf("Expected data %q, got %q", tt.expectedData, w.Body.String())
+				}
+			}
+		})
+	}
+}
+
+func TestRangeRequestHeadObject(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+	bucket := "test-bucket"
+	key := "test-object"
+
+	// Create bucket
+	handler.storage.CreateBucket(bucket)
+
+	// Upload test object (36 bytes)
+	testData := []byte("0123456789abcdefghijklmnopqrstuvwxyz")
+	handler.storage.PutObject(bucket, key, bytes.NewReader(testData), storage.ObjectMetadata{
+		ContentType: "text/plain",
+	})
+
+	tests := []struct {
+		name               string
+		rangeHeader        string
+		expectedStatus     int
+		expectedLength     string
+		expectedRange      string
+		expectContentRange bool
+	}{
+		{
+			name:               "no range - full object",
+			rangeHeader:        "",
+			expectedStatus:     http.StatusOK,
+			expectedLength:     "36",
+			expectContentRange: false,
+		},
+		{
+			name:               "first 10 bytes",
+			rangeHeader:        "bytes=0-9",
+			expectedStatus:     http.StatusPartialContent,
+			expectedLength:     "10",
+			expectedRange:      "bytes 0-9/36",
+			expectContentRange: true,
+		},
+		{
+			name:               "last 10 bytes",
+			rangeHeader:        "bytes=-10",
+			expectedStatus:     http.StatusPartialContent,
+			expectedLength:     "10",
+			expectedRange:      "bytes 26-35/36",
+			expectContentRange: true,
+		},
+		{
+			name:               "invalid range - start beyond size",
+			rangeHeader:        "bytes=100-200",
+			expectedStatus:     http.StatusRequestedRangeNotSatisfiable,
+			expectContentRange: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest("HEAD", "/"+bucket+"/"+key, nil)
+			if tt.rangeHeader != "" {
+				req.Header.Set("Range", tt.rangeHeader)
+			}
+			w := httptest.NewRecorder()
+
+			handler.ServeHTTP(w, req)
+
+			if w.Code != tt.expectedStatus {
+				t.Errorf("Expected status %d, got %d", tt.expectedStatus, w.Code)
+			}
+
+			if tt.expectedStatus == http.StatusOK || tt.expectedStatus == http.StatusPartialContent {
+				// Check Accept-Ranges header
+				if got := w.Header().Get("Accept-Ranges"); got != "bytes" {
+					t.Errorf("Expected Accept-Ranges: bytes, got %s", got)
+				}
+
+				// Check Content-Length
+				if got := w.Header().Get("Content-Length"); got != tt.expectedLength {
+					t.Errorf("Expected Content-Length: %s, got %s", tt.expectedLength, got)
+				}
+
+				// Check Content-Range header
+				if tt.expectContentRange && tt.expectedStatus == http.StatusPartialContent {
+					if got := w.Header().Get("Content-Range"); got != tt.expectedRange {
+						t.Errorf("Expected Content-Range: %s, got %s", tt.expectedRange, got)
+					}
+				}
+
+				// Verify body is empty for HEAD
+				if w.Body.Len() != 0 {
+					t.Error("Expected empty body for HEAD request")
+				}
+			}
+		})
+	}
+}
+
+func TestRangeRequestIfRange(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+	bucket := "test-bucket"
+	key := "test-object"
+
+	// Create bucket
+	handler.storage.CreateBucket(bucket)
+
+	// Upload test object
+	testData := []byte("0123456789abcdefghijklmnopqrstuvwxyz")
+	handler.storage.PutObject(bucket, key, bytes.NewReader(testData), storage.ObjectMetadata{
+		ContentType: "text/plain",
+	})
+
+	// Get the ETag
+	metadata, _ := handler.storage.HeadObject(bucket, key)
+	etag := fmt.Sprintf(`"%s"`, metadata.ETag)
+
+	tests := []struct {
+		name           string
+		rangeHeader    string
+		ifRangeHeader  string
+		expectedStatus int
+		expectedData   string
+	}{
+		{
+			name:           "If-Range matches ETag - return range",
+			rangeHeader:    "bytes=0-9",
+			ifRangeHeader:  etag,
+			expectedStatus: http.StatusPartialContent,
+			expectedData:   "0123456789",
+		},
+		{
+			name:           "If-Range doesn't match ETag - return full object",
+			rangeHeader:    "bytes=0-9",
+			ifRangeHeader:  `"wrong-etag"`,
+			expectedStatus: http.StatusOK,
+			expectedData:   string(testData),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest("GET", "/"+bucket+"/"+key, nil)
+			req.Header.Set("Range", tt.rangeHeader)
+			req.Header.Set("If-Range", tt.ifRangeHeader)
+			w := httptest.NewRecorder()
+
+			handler.ServeHTTP(w, req)
+
+			if w.Code != tt.expectedStatus {
+				t.Errorf("Expected status %d, got %d", tt.expectedStatus, w.Code)
+			}
+
+			if w.Body.String() != tt.expectedData {
+				t.Errorf("Expected data %q, got %q", tt.expectedData, w.Body.String())
+			}
+		})
+	}
+}

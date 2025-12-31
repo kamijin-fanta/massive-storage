@@ -38,4 +38,7 @@ var (
 
 	// ErrInvalidRequest is returned when the request is invalid
 	ErrInvalidRequest = errors.New("invalid request")
+
+	// ErrInvalidRange is returned when a range request is invalid or not satisfiable
+	ErrInvalidRange = errors.New("invalid range")
 )
