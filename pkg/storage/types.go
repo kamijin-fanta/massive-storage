@@ -36,6 +36,8 @@ type ObjectMetadata struct {
 	CustomMetadata map[string]string `json:"custom_metadata,omitempty"`
 	// Checksums holds additional checksum values beyond ETag/MD5
 	Checksums *Checksums `json:"checksums,omitempty"`
+	// VersionID is the version identifier (empty for unversioned objects)
+	VersionID string `json:"version_id,omitempty"`
 }
 
 // BucketInfo holds information about a bucket
@@ -119,6 +121,10 @@ type VersionInfo struct {
 	IsLatest bool
 	// IsDeleteMarker indicates if this version is a delete marker
 	IsDeleteMarker bool
+	// Key is the object key (needed for delete markers in API responses)
+	Key string
+	// LastModified is the last modification time (needed for delete markers in API responses)
+	LastModified time.Time
 }
 
 // VersionMetadata represents metadata for a versioned object (persisted to .meta file)

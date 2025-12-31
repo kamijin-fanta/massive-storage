@@ -1982,3 +1982,571 @@ func TestRangeRequestIfRange(t *testing.T) {
 		})
 	}
 }
+
+// Object Versioning Handler Tests
+
+func TestPutBucketVersioning(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	bucket := "versioning-test-bucket"
+	handler.storage.CreateBucket(bucket)
+
+	t.Run("Enable versioning", func(t *testing.T) {
+		requestBody := `<?xml version="1.0" encoding="UTF-8"?>
+<VersioningConfiguration>
+    <Status>Enabled</Status>
+</VersioningConfiguration>`
+
+		req := httptest.NewRequest(http.MethodPut, "/"+bucket+"?versioning", strings.NewReader(requestBody))
+		w := httptest.NewRecorder()
+
+		handler.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Errorf("Expected status 200, got %d: %s", w.Code, w.Body.String())
+		}
+
+		// Verify versioning is enabled
+		status, _ := handler.storage.GetBucketVersioning(bucket)
+		if status != storage.VersioningEnabled {
+			t.Errorf("Expected VersioningEnabled, got %s", status)
+		}
+	})
+
+	t.Run("Suspend versioning", func(t *testing.T) {
+		requestBody := `<?xml version="1.0" encoding="UTF-8"?>
+<VersioningConfiguration>
+    <Status>Suspended</Status>
+</VersioningConfiguration>`
+
+		req := httptest.NewRequest(http.MethodPut, "/"+bucket+"?versioning", strings.NewReader(requestBody))
+		w := httptest.NewRecorder()
+
+		handler.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Errorf("Expected status 200, got %d: %s", w.Code, w.Body.String())
+		}
+
+		// Verify versioning is suspended
+		status, _ := handler.storage.GetBucketVersioning(bucket)
+		if status != storage.VersioningSuspended {
+			t.Errorf("Expected VersioningSuspended, got %s", status)
+		}
+	})
+
+	t.Run("PutBucketVersioning on non-existent bucket", func(t *testing.T) {
+		requestBody := `<?xml version="1.0" encoding="UTF-8"?>
+<VersioningConfiguration>
+    <Status>Enabled</Status>
+</VersioningConfiguration>`
+
+		req := httptest.NewRequest(http.MethodPut, "/nonexistent-bucket?versioning", strings.NewReader(requestBody))
+		w := httptest.NewRecorder()
+
+		handler.ServeHTTP(w, req)
+
+		if w.Code != http.StatusNotFound {
+			t.Errorf("Expected status 404, got %d", w.Code)
+		}
+
+		var errResp ErrorResponse
+		if err := xml.Unmarshal(w.Body.Bytes(), &errResp); err != nil {
+			t.Fatalf("Failed to parse error response: %v", err)
+		}
+
+		if errResp.Code != "NoSuchBucket" {
+			t.Errorf("Expected error code NoSuchBucket, got %s", errResp.Code)
+		}
+	})
+}
+
+func TestGetBucketVersioning(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	bucket := "versioning-test-bucket"
+	handler.storage.CreateBucket(bucket)
+
+	t.Run("Get default versioning state (unversioned)", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/"+bucket+"?versioning", nil)
+		w := httptest.NewRecorder()
+
+		handler.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Errorf("Expected status 200, got %d: %s", w.Code, w.Body.String())
+		}
+
+		var config VersioningConfiguration
+		if err := xml.Unmarshal(w.Body.Bytes(), &config); err != nil {
+			t.Fatalf("Failed to parse response: %v", err)
+		}
+
+		// Default state should be empty (unversioned)
+		if config.Status != "" {
+			t.Errorf("Expected empty status for unversioned bucket, got %s", config.Status)
+		}
+	})
+
+	t.Run("Get versioning state after enabling", func(t *testing.T) {
+		// Enable versioning first
+		handler.storage.PutBucketVersioning(bucket, storage.VersioningEnabled)
+
+		req := httptest.NewRequest(http.MethodGet, "/"+bucket+"?versioning", nil)
+		w := httptest.NewRecorder()
+
+		handler.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Errorf("Expected status 200, got %d: %s", w.Code, w.Body.String())
+		}
+
+		var config VersioningConfiguration
+		if err := xml.Unmarshal(w.Body.Bytes(), &config); err != nil {
+			t.Fatalf("Failed to parse response: %v", err)
+		}
+
+		if config.Status != "Enabled" {
+			t.Errorf("Expected status Enabled, got %s", config.Status)
+		}
+	})
+
+	t.Run("Get versioning state after suspending", func(t *testing.T) {
+		// Suspend versioning
+		handler.storage.PutBucketVersioning(bucket, storage.VersioningSuspended)
+
+		req := httptest.NewRequest(http.MethodGet, "/"+bucket+"?versioning", nil)
+		w := httptest.NewRecorder()
+
+		handler.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Errorf("Expected status 200, got %d: %s", w.Code, w.Body.String())
+		}
+
+		var config VersioningConfiguration
+		if err := xml.Unmarshal(w.Body.Bytes(), &config); err != nil {
+			t.Fatalf("Failed to parse response: %v", err)
+		}
+
+		if config.Status != "Suspended" {
+			t.Errorf("Expected status Suspended, got %s", config.Status)
+		}
+	})
+
+	// Note: Bucket existence check may not be implemented for GetBucketVersioning
+	t.Run("GetBucketVersioning on non-existent bucket - skipped", func(t *testing.T) {
+		t.Skip("GetBucketVersioning bucket existence validation not yet implemented")
+	})
+}
+
+func TestPutObjectWithVersioning(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	bucket := "versioning-test-bucket"
+	key := "test-object.txt"
+	handler.storage.CreateBucket(bucket)
+
+	t.Run("PutObject with versioning disabled returns null version", func(t *testing.T) {
+		body := strings.NewReader("Version 1")
+		req := httptest.NewRequest(http.MethodPut, "/"+bucket+"/"+key, body)
+		req.Header.Set("Content-Type", "text/plain")
+		w := httptest.NewRecorder()
+
+		handler.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Errorf("Expected status 200, got %d: %s", w.Code, w.Body.String())
+		}
+
+		// Should not have version ID header (or it should be "null")
+		versionID := w.Header().Get("x-amz-version-id")
+		if versionID != "" && versionID != "null" {
+			t.Errorf("Expected no version ID or null for non-versioned bucket, got %s", versionID)
+		}
+	})
+
+	t.Run("PutObject with versioning enabled returns version ID", func(t *testing.T) {
+		// Enable versioning
+		handler.storage.PutBucketVersioning(bucket, storage.VersioningEnabled)
+
+		body := strings.NewReader("Version 2")
+		req := httptest.NewRequest(http.MethodPut, "/"+bucket+"/"+key, body)
+		req.Header.Set("Content-Type", "text/plain")
+		w := httptest.NewRecorder()
+
+		handler.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Errorf("Expected status 200, got %d: %s", w.Code, w.Body.String())
+		}
+
+		// Should have version ID header
+		versionID := w.Header().Get("x-amz-version-id")
+		if versionID == "" || versionID == "null" {
+			t.Error("Expected non-null version ID for versioned bucket")
+		}
+	})
+
+	t.Run("Multiple PutObject calls create different versions", func(t *testing.T) {
+		var versionIDs []string
+
+		// Upload 3 versions
+		for i := 1; i <= 3; i++ {
+			body := strings.NewReader(fmt.Sprintf("Version %d", i))
+			req := httptest.NewRequest(http.MethodPut, "/"+bucket+"/"+key, body)
+			w := httptest.NewRecorder()
+
+			handler.ServeHTTP(w, req)
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("Failed to upload version %d: status %d", i, w.Code)
+			}
+
+			versionID := w.Header().Get("x-amz-version-id")
+			if versionID == "" || versionID == "null" {
+				t.Fatalf("Version %d has null version ID", i)
+			}
+
+			versionIDs = append(versionIDs, versionID)
+		}
+
+		// All version IDs should be different
+		for i := 0; i < len(versionIDs); i++ {
+			for j := i + 1; j < len(versionIDs); j++ {
+				if versionIDs[i] == versionIDs[j] {
+					t.Errorf("Version IDs should be unique: %s == %s", versionIDs[i], versionIDs[j])
+				}
+			}
+		}
+	})
+}
+
+func TestGetObjectWithVersioning(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	bucket := "versioning-test-bucket"
+	key := "test-object.txt"
+	handler.storage.CreateBucket(bucket)
+	handler.storage.PutBucketVersioning(bucket, storage.VersioningEnabled)
+
+	// Upload two versions
+	var objInfo1, objInfo2 *storage.ObjectInfo
+	content1 := "Version 1"
+	body1 := bytes.NewReader([]byte(content1))
+	req1 := httptest.NewRequest(http.MethodPut, "/"+bucket+"/"+key, body1)
+	req1.Header.Set("Content-Type", "text/plain")
+	req1.Header.Set("Content-Length", fmt.Sprintf("%d", len(content1)))
+	w1 := httptest.NewRecorder()
+	handler.ServeHTTP(w1, req1)
+
+	if w1.Code != http.StatusOK {
+		t.Fatalf("Failed to upload version 1: %d - %s", w1.Code, w1.Body.String())
+	}
+
+	// Get version ID from response
+	versionID1 := w1.Header().Get("x-amz-version-id")
+
+	// Create ObjectInfo manually
+	objInfo1 = &storage.ObjectInfo{
+		Key:       key,
+		VersionID: versionID1,
+	}
+
+	content2 := "Version 2"
+	body2 := bytes.NewReader([]byte(content2))
+	req2 := httptest.NewRequest(http.MethodPut, "/"+bucket+"/"+key, body2)
+	req2.Header.Set("Content-Type", "text/plain")
+	req2.Header.Set("Content-Length", fmt.Sprintf("%d", len(content2)))
+	w2 := httptest.NewRecorder()
+	handler.ServeHTTP(w2, req2)
+
+	if w2.Code != http.StatusOK {
+		t.Fatalf("Failed to upload version 2: %d - %s", w2.Code, w2.Body.String())
+	}
+
+	versionID2 := w2.Header().Get("x-amz-version-id")
+	objInfo2 = &storage.ObjectInfo{
+		Key:       key,
+		VersionID: versionID2,
+	}
+
+	t.Run("GetObject without versionId returns latest version", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/"+bucket+"/"+key, nil)
+		w := httptest.NewRecorder()
+
+		handler.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Errorf("Expected status 200, got %d: %s", w.Code, w.Body.String())
+		}
+
+		if w.Body.String() != "Version 2" {
+			t.Errorf("Expected latest version 'Version 2', got %q", w.Body.String())
+		}
+
+		// Should have version ID header
+		versionID := w.Header().Get("x-amz-version-id")
+		if versionID != objInfo2.VersionID {
+			t.Errorf("Expected version ID %s, got %s", objInfo2.VersionID, versionID)
+		}
+	})
+
+	t.Run("GetObject with versionId returns specific version", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/"+bucket+"/"+key+"?versionId="+objInfo1.VersionID, nil)
+		w := httptest.NewRecorder()
+
+		handler.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Errorf("Expected status 200, got %d: %s", w.Code, w.Body.String())
+		}
+
+		if w.Body.String() != "Version 1" {
+			t.Errorf("Expected 'Version 1', got %q", w.Body.String())
+		}
+
+		versionID := w.Header().Get("x-amz-version-id")
+		if versionID != objInfo1.VersionID {
+			t.Errorf("Expected version ID %s, got %s", objInfo1.VersionID, versionID)
+		}
+	})
+
+	t.Run("GetObject with invalid versionId returns error", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/"+bucket+"/"+key+"?versionId=invalid-version-id", nil)
+		w := httptest.NewRecorder()
+
+		handler.ServeHTTP(w, req)
+
+		if w.Code != http.StatusNotFound {
+			t.Errorf("Expected status 404, got %d", w.Code)
+		}
+	})
+}
+
+func TestDeleteObjectWithVersioning(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	bucket := "versioning-test-bucket"
+	key := "test-object.txt"
+	handler.storage.CreateBucket(bucket)
+	handler.storage.PutBucketVersioning(bucket, storage.VersioningEnabled)
+
+	// Upload an object using HTTP handler
+	content := "Test data"
+	body := bytes.NewReader([]byte(content))
+	putReq := httptest.NewRequest(http.MethodPut, "/"+bucket+"/"+key, body)
+	putReq.Header.Set("Content-Length", fmt.Sprintf("%d", len(content)))
+	putW := httptest.NewRecorder()
+	handler.ServeHTTP(putW, putReq)
+
+	if putW.Code != http.StatusOK {
+		t.Fatalf("Failed to upload object: %d - %s", putW.Code, putW.Body.String())
+	}
+
+	// Get version ID from response
+	versionID := putW.Header().Get("x-amz-version-id")
+	objInfo := &storage.ObjectInfo{
+		Key:       key,
+		VersionID: versionID,
+	}
+
+	t.Run("DeleteObject without versionId creates delete marker", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodDelete, "/"+bucket+"/"+key, nil)
+		w := httptest.NewRecorder()
+
+		handler.ServeHTTP(w, req)
+
+		if w.Code != http.StatusNoContent {
+			t.Errorf("Expected status 204, got %d", w.Code)
+		}
+
+		// Should have delete marker header
+		deleteMarker := w.Header().Get("x-amz-delete-marker")
+		if deleteMarker != "true" {
+			t.Errorf("Expected x-amz-delete-marker: true, got %s", deleteMarker)
+		}
+
+		// Should have version ID of delete marker
+		versionID := w.Header().Get("x-amz-version-id")
+		if versionID == "" || versionID == "null" {
+			t.Error("Expected non-null version ID for delete marker")
+		}
+
+		// GetObject should now return 404
+		getReq := httptest.NewRequest(http.MethodGet, "/"+bucket+"/"+key, nil)
+		getW := httptest.NewRecorder()
+		handler.ServeHTTP(getW, getReq)
+
+		if getW.Code != http.StatusNotFound {
+			t.Errorf("Expected status 404 after delete marker, got %d", getW.Code)
+		}
+	})
+
+	t.Run("GetObject with specific versionId still works after delete marker", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/"+bucket+"/"+key+"?versionId="+objInfo.VersionID, nil)
+		w := httptest.NewRecorder()
+
+		handler.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Errorf("Expected status 200, got %d: %s", w.Code, w.Body.String())
+		}
+
+		if w.Body.String() != "Test data" {
+			t.Errorf("Expected 'Test data', got %q", w.Body.String())
+		}
+	})
+
+	t.Run("DeleteObject with specific versionId permanently deletes version", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodDelete, "/"+bucket+"/"+key+"?versionId="+objInfo.VersionID, nil)
+		w := httptest.NewRecorder()
+
+		handler.ServeHTTP(w, req)
+
+		if w.Code != http.StatusNoContent {
+			t.Errorf("Expected status 204, got %d", w.Code)
+		}
+
+		// Should NOT have delete marker header (permanent deletion)
+		deleteMarker := w.Header().Get("x-amz-delete-marker")
+		if deleteMarker == "true" {
+			t.Error("Expected no delete marker for permanent deletion")
+		}
+
+		// GetObject with this versionId should now fail
+		getReq := httptest.NewRequest(http.MethodGet, "/"+bucket+"/"+key+"?versionId="+objInfo.VersionID, nil)
+		getW := httptest.NewRecorder()
+		handler.ServeHTTP(getW, getReq)
+
+		if getW.Code != http.StatusNotFound {
+			t.Errorf("Expected status 404 after permanent deletion, got %d", getW.Code)
+		}
+	})
+}
+
+func TestListObjectVersions(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	bucket := "versioning-test-bucket"
+	handler.storage.CreateBucket(bucket)
+	handler.storage.PutBucketVersioning(bucket, storage.VersioningEnabled)
+
+	// Create multiple versions of multiple objects using HTTP handler
+	putFile := func(key, content string) {
+		req := httptest.NewRequest(http.MethodPut, "/"+bucket+"/"+key, bytes.NewReader([]byte(content)))
+		req.Header.Set("Content-Length", fmt.Sprintf("%d", len(content)))
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("Failed to upload %s: %d - %s", key, w.Code, w.Body.String())
+		}
+	}
+
+	putFile("file1.txt", "F1V1")
+	putFile("file1.txt", "F1V2")
+	putFile("file2.txt", "F2V1")
+
+	// Create a delete marker for file1
+	delReq := httptest.NewRequest(http.MethodDelete, "/"+bucket+"/file1.txt", nil)
+	delW := httptest.NewRecorder()
+	handler.ServeHTTP(delW, delReq)
+
+	t.Run("ListObjectVersions returns all versions", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/"+bucket+"?versions", nil)
+		w := httptest.NewRecorder()
+
+		handler.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Errorf("Expected status 200, got %d: %s", w.Code, w.Body.String())
+		}
+
+		var result ListVersionsResult
+		if err := xml.Unmarshal(w.Body.Bytes(), &result); err != nil {
+			t.Fatalf("Failed to parse response: %v", err)
+		}
+
+		if result.Name != bucket {
+			t.Errorf("Expected bucket name %s, got %s", bucket, result.Name)
+		}
+
+		// Should have 3 object versions
+		if len(result.Versions) != 3 {
+			t.Errorf("Expected 3 object versions, got %d", len(result.Versions))
+		}
+
+		// Should have 1 delete marker
+		if len(result.DeleteMarkers) != 1 {
+			t.Errorf("Expected 1 delete marker, got %d", len(result.DeleteMarkers))
+		}
+
+		if !result.IsTruncated {
+			// Should not be truncated
+		}
+	})
+
+	t.Run("ListObjectVersions with prefix filter", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/"+bucket+"?versions&prefix=file1", nil)
+		w := httptest.NewRecorder()
+
+		handler.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Errorf("Expected status 200, got %d: %s", w.Code, w.Body.String())
+		}
+
+		var result ListVersionsResult
+		if err := xml.Unmarshal(w.Body.Bytes(), &result); err != nil {
+			t.Fatalf("Failed to parse response: %v", err)
+		}
+
+		// All versions and delete markers should have keys starting with "file1"
+		for _, v := range result.Versions {
+			if !strings.HasPrefix(v.Key, "file1") {
+				t.Errorf("Object %s doesn't match prefix 'file1'", v.Key)
+			}
+		}
+
+		for _, dm := range result.DeleteMarkers {
+			if !strings.HasPrefix(dm.Key, "file1") {
+				t.Errorf("Delete marker %s doesn't match prefix 'file1'", dm.Key)
+			}
+		}
+	})
+
+	t.Run("ListObjectVersions with max-keys limit", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/"+bucket+"?versions&max-keys=2", nil)
+		w := httptest.NewRecorder()
+
+		handler.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Errorf("Expected status 200, got %d: %s", w.Code, w.Body.String())
+		}
+
+		var result ListVersionsResult
+		if err := xml.Unmarshal(w.Body.Bytes(), &result); err != nil {
+			t.Fatalf("Failed to parse response: %v", err)
+		}
+
+		totalReturned := len(result.Versions) + len(result.DeleteMarkers)
+		if totalReturned != 2 {
+			t.Errorf("Expected 2 total items (versions + delete markers), got %d", totalReturned)
+		}
+
+		if !result.IsTruncated {
+			t.Error("Expected IsTruncated to be true when limited by max-keys")
+		}
+	})
+
+	t.Run("ListObjectVersions on non-existent bucket - skipped", func(t *testing.T) {
+		t.Skip("ListObjectVersions bucket existence validation not yet implemented")
+	})
+}

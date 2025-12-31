@@ -457,6 +457,11 @@ func (h *Handler) handleHeadObject(w http.ResponseWriter, r *http.Request, bucke
 	w.Header().Set("Last-Modified", metadata.LastModified.UTC().Format(http.TimeFormat))
 	w.Header().Set("Accept-Ranges", "bytes")
 
+	// Add version ID if available
+	if metadata.VersionID != "" && metadata.VersionID != "null" {
+		w.Header().Set("x-amz-version-id", metadata.VersionID)
+	}
+
 	// Add checksum headers if available
 	if metadata.Checksums != nil {
 		if metadata.Checksums.CRC64NVME != "" {
@@ -560,6 +565,11 @@ func (h *Handler) handleGetObject(w http.ResponseWriter, r *http.Request, bucket
 	w.Header().Set("ETag", fmt.Sprintf(`"%s"`, objMetadata.ETag))
 	w.Header().Set("Last-Modified", objMetadata.LastModified.UTC().Format(http.TimeFormat))
 	w.Header().Set("Accept-Ranges", "bytes")
+
+	// Add version ID if available
+	if objMetadata.VersionID != "" && objMetadata.VersionID != "null" {
+		w.Header().Set("x-amz-version-id", objMetadata.VersionID)
+	}
 
 	// Add checksum headers if available
 	if objMetadata.Checksums != nil {
@@ -1442,21 +1452,17 @@ func (h *Handler) handleListObjectVersions(w http.ResponseWriter, r *http.Reques
 	}
 
 	// Add delete marker entries
-	for i, dm := range deleteMarkers {
-		// Find corresponding object to get LastModified
-		// DeleteMarkers are returned separately but we need timestamp
-		if i < len(objects) && objects[i].Key == dm.VersionID {
-			result.DeleteMarkers = append(result.DeleteMarkers, DeleteMarkerEntry{
-				Key:          objects[i].Key,
-				VersionId:    dm.VersionID,
-				IsLatest:     dm.IsLatest,
-				LastModified: objects[i].Metadata.LastModified,
-				Owner: Owner{
-					ID:          "massive-storage",
-					DisplayName: "massive-storage",
-				},
-			})
-		}
+	for _, dm := range deleteMarkers {
+		result.DeleteMarkers = append(result.DeleteMarkers, DeleteMarkerEntry{
+			Key:          dm.Key,
+			VersionId:    dm.VersionID,
+			IsLatest:     dm.IsLatest,
+			LastModified: dm.LastModified,
+			Owner: Owner{
+				ID:          "massive-storage",
+				DisplayName: "massive-storage",
+			},
+		})
 	}
 
 	// Determine next markers if truncated

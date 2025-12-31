@@ -2020,3 +2020,510 @@ func TestCopyObjectIntegration(t *testing.T) {
 		}
 	})
 }
+
+// Object Versioning Integration Tests with MinIO SDK
+
+func TestVersioningIntegrationMinIO(t *testing.T) {
+	ts := setupTestServer(t)
+	defer ts.cleanup()
+
+	// Create MinIO client
+	client, err := minio.New(ts.endpoint, &minio.Options{
+		Creds:  miniocreds.NewStaticV4("test-access-key", "test-secret-key", ""),
+		Secure: false,
+	})
+	if err != nil {
+		t.Fatalf("Failed to create MinIO client: %v", err)
+	}
+
+	ctx := context.Background()
+	bucketName := "versioning-test-minio"
+
+	// Create bucket
+	err = client.MakeBucket(ctx, bucketName, minio.MakeBucketOptions{})
+	if err != nil {
+		t.Fatalf("MakeBucket failed: %v", err)
+	}
+	defer client.RemoveBucket(ctx, bucketName)
+
+	t.Run("Enable and get versioning status", func(t *testing.T) {
+		// Enable versioning using raw HTTP (MinIO Go SDK doesn't have direct versioning API)
+		req, _ := http.NewRequest("PUT", fmt.Sprintf("http://%s/%s?versioning", ts.endpoint, bucketName),
+			strings.NewReader(`<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>`))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Failed to enable versioning: %v", err)
+		}
+		resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("Expected status 200, got %d", resp.StatusCode)
+		}
+
+		// Get versioning status
+		getReq, _ := http.NewRequest("GET", fmt.Sprintf("http://%s/%s?versioning", ts.endpoint, bucketName), nil)
+		getResp, err := http.DefaultClient.Do(getReq)
+		if err != nil {
+			t.Fatalf("Failed to get versioning status: %v", err)
+		}
+		defer getResp.Body.Close()
+
+		body, _ := io.ReadAll(getResp.Body)
+		if !strings.Contains(string(body), "Enabled") {
+			t.Errorf("Expected versioning to be Enabled, got: %s", string(body))
+		}
+	})
+
+	t.Run("Upload multiple versions and retrieve", func(t *testing.T) {
+		objectKey := "test-object.txt"
+
+		// Upload version 1
+		_, err := client.PutObject(ctx, bucketName, objectKey,
+			strings.NewReader("Version 1 content"),
+			17, minio.PutObjectOptions{})
+		if err != nil {
+			t.Fatalf("Failed to upload version 1: %v", err)
+		}
+
+		// Upload version 2
+		_, err = client.PutObject(ctx, bucketName, objectKey,
+			strings.NewReader("Version 2 content"),
+			17, minio.PutObjectOptions{})
+		if err != nil {
+			t.Fatalf("Failed to upload version 2: %v", err)
+		}
+
+		// Get latest version (should be version 2)
+		obj, err := client.GetObject(ctx, bucketName, objectKey, minio.GetObjectOptions{})
+		if err != nil {
+			t.Fatalf("Failed to get object: %v", err)
+		}
+		defer obj.Close()
+
+		data, _ := io.ReadAll(obj)
+		if !strings.Contains(string(data), "Version 2 content") {
+			t.Errorf("Expected latest version to be 'Version 2 content', got: %s", string(data))
+		}
+	})
+
+	t.Run("Delete object creates delete marker", func(t *testing.T) {
+		objectKey := "delete-marker-test.txt"
+
+		// Upload object
+		_, err := client.PutObject(ctx, bucketName, objectKey,
+			strings.NewReader("Will be deleted"),
+			15, minio.PutObjectOptions{})
+		if err != nil {
+			t.Fatalf("Failed to upload object: %v", err)
+		}
+
+		// Delete object (should create delete marker)
+		err = client.RemoveObject(ctx, bucketName, objectKey, minio.RemoveObjectOptions{})
+		if err != nil {
+			t.Fatalf("Failed to delete object: %v", err)
+		}
+
+		// Try to get object (should fail because of delete marker)
+		_, err = client.StatObject(ctx, bucketName, objectKey, minio.StatObjectOptions{})
+		if err == nil {
+			t.Error("Expected error when getting object with delete marker")
+		}
+	})
+}
+
+// Object Versioning Integration Tests with AWS SDK v2
+
+func TestVersioningIntegrationAWS(t *testing.T) {
+	ts := setupTestServer(t)
+	defer ts.cleanup()
+
+	// Create AWS S3 client
+	client := s3.New(s3.Options{
+		BaseEndpoint: aws.String("http://" + ts.endpoint),
+		Region:       "us-east-1",
+		Credentials:  credentials.NewStaticCredentialsProvider("test-access-key", "test-secret-key", ""),
+		UsePathStyle: true,
+	})
+
+	ctx := context.Background()
+	bucketName := "versioning-test-aws"
+
+	// Create bucket
+	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{
+		Bucket: aws.String(bucketName),
+	})
+	if err != nil {
+		t.Fatalf("CreateBucket failed: %v", err)
+	}
+	defer client.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: aws.String(bucketName)})
+
+	t.Run("Enable versioning", func(t *testing.T) {
+		_, err := client.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{
+			Bucket: aws.String(bucketName),
+			VersioningConfiguration: &s3types.VersioningConfiguration{
+				Status: s3types.BucketVersioningStatusEnabled,
+			},
+		})
+		if err != nil {
+			t.Fatalf("PutBucketVersioning failed: %v", err)
+		}
+	})
+
+	t.Run("Get versioning status", func(t *testing.T) {
+		result, err := client.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{
+			Bucket: aws.String(bucketName),
+		})
+		if err != nil {
+			t.Fatalf("GetBucketVersioning failed: %v", err)
+		}
+
+		if result.Status != s3types.BucketVersioningStatusEnabled {
+			t.Errorf("Expected versioning status Enabled, got %v", result.Status)
+		}
+	})
+
+	t.Run("Upload multiple versions", func(t *testing.T) {
+		objectKey := "test-object.txt"
+
+		// Upload version 1
+		putResp1, err := client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(objectKey),
+			Body:   bytes.NewReader([]byte("Version 1 content")),
+		})
+		if err != nil {
+			t.Fatalf("Failed to upload version 1: %v", err)
+		}
+
+		if putResp1.VersionId == nil || *putResp1.VersionId == "" || *putResp1.VersionId == "null" {
+			t.Error("Expected non-null version ID for version 1")
+		}
+
+		versionID1 := *putResp1.VersionId
+
+		// Upload version 2
+		putResp2, err := client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(objectKey),
+			Body:   bytes.NewReader([]byte("Version 2 content")),
+		})
+		if err != nil {
+			t.Fatalf("Failed to upload version 2: %v", err)
+		}
+
+		if putResp2.VersionId == nil || *putResp2.VersionId == "" || *putResp2.VersionId == "null" {
+			t.Error("Expected non-null version ID for version 2")
+		}
+
+		versionID2 := *putResp2.VersionId
+
+		// Version IDs should be different
+		if versionID1 == versionID2 {
+			t.Error("Version IDs should be different")
+		}
+
+		// Get latest version (should be version 2)
+		getResp, err := client.GetObject(ctx, &s3.GetObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(objectKey),
+		})
+		if err != nil {
+			t.Fatalf("Failed to get latest version: %v", err)
+		}
+		defer getResp.Body.Close()
+
+		data, _ := io.ReadAll(getResp.Body)
+		if string(data) != "Version 2 content" {
+			t.Errorf("Expected 'Version 2 content', got %q", string(data))
+		}
+
+		if getResp.VersionId == nil || *getResp.VersionId != versionID2 {
+			t.Errorf("Expected version ID %s, got %v", versionID2, getResp.VersionId)
+		}
+
+		// Get specific version 1
+		getResp1, err := client.GetObject(ctx, &s3.GetObjectInput{
+			Bucket:    aws.String(bucketName),
+			Key:       aws.String(objectKey),
+			VersionId: aws.String(versionID1),
+		})
+		if err != nil {
+			t.Fatalf("Failed to get version 1: %v", err)
+		}
+		defer getResp1.Body.Close()
+
+		data1, _ := io.ReadAll(getResp1.Body)
+		if string(data1) != "Version 1 content" {
+			t.Errorf("Expected 'Version 1 content', got %q", string(data1))
+		}
+
+		// Cleanup
+		client.DeleteObject(ctx, &s3.DeleteObjectInput{
+			Bucket:    aws.String(bucketName),
+			Key:       aws.String(objectKey),
+			VersionId: aws.String(versionID1),
+		})
+		client.DeleteObject(ctx, &s3.DeleteObjectInput{
+			Bucket:    aws.String(bucketName),
+			Key:       aws.String(objectKey),
+			VersionId: aws.String(versionID2),
+		})
+	})
+
+	t.Run("Delete object creates delete marker", func(t *testing.T) {
+		objectKey := "delete-marker-test.txt"
+
+		// Upload object
+		putResp, err := client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(objectKey),
+			Body:   bytes.NewReader([]byte("Will be deleted")),
+		})
+		if err != nil {
+			t.Fatalf("Failed to upload object: %v", err)
+		}
+
+		originalVersionID := *putResp.VersionId
+
+		// Delete object (should create delete marker)
+		deleteResp, err := client.DeleteObject(ctx, &s3.DeleteObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(objectKey),
+		})
+		if err != nil {
+			t.Fatalf("Failed to delete object: %v", err)
+		}
+
+		if deleteResp.DeleteMarker == nil || !*deleteResp.DeleteMarker {
+			t.Error("Expected DeleteMarker to be true")
+		}
+
+		if deleteResp.VersionId == nil || *deleteResp.VersionId == "" {
+			t.Error("Expected version ID for delete marker")
+		}
+
+		deleteMarkerID := *deleteResp.VersionId
+
+		// Try to get object (should fail because of delete marker)
+		_, err = client.GetObject(ctx, &s3.GetObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(objectKey),
+		})
+		if err == nil {
+			t.Error("Expected error when getting object with delete marker")
+		}
+
+		// Get object with original version ID should still work
+		getResp, err := client.GetObject(ctx, &s3.GetObjectInput{
+			Bucket:    aws.String(bucketName),
+			Key:       aws.String(objectKey),
+			VersionId: aws.String(originalVersionID),
+		})
+		if err != nil {
+			t.Fatalf("Failed to get object by version ID: %v", err)
+		}
+		defer getResp.Body.Close()
+
+		data, _ := io.ReadAll(getResp.Body)
+		if string(data) != "Will be deleted" {
+			t.Errorf("Expected 'Will be deleted', got %q", string(data))
+		}
+
+		// Cleanup
+		client.DeleteObject(ctx, &s3.DeleteObjectInput{
+			Bucket:    aws.String(bucketName),
+			Key:       aws.String(objectKey),
+			VersionId: aws.String(originalVersionID),
+		})
+		client.DeleteObject(ctx, &s3.DeleteObjectInput{
+			Bucket:    aws.String(bucketName),
+			Key:       aws.String(objectKey),
+			VersionId: aws.String(deleteMarkerID),
+		})
+	})
+
+	t.Run("Permanently delete specific version", func(t *testing.T) {
+		objectKey := "permanent-delete-test.txt"
+
+		// Upload two versions
+		putResp1, _ := client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(objectKey),
+			Body:   bytes.NewReader([]byte("Version 1")),
+		})
+		versionID1 := *putResp1.VersionId
+
+		putResp2, _ := client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(objectKey),
+			Body:   bytes.NewReader([]byte("Version 2")),
+		})
+		versionID2 := *putResp2.VersionId
+
+		// Permanently delete version 1
+		deleteResp, err := client.DeleteObject(ctx, &s3.DeleteObjectInput{
+			Bucket:    aws.String(bucketName),
+			Key:       aws.String(objectKey),
+			VersionId: aws.String(versionID1),
+		})
+		if err != nil {
+			t.Fatalf("Failed to delete version 1: %v", err)
+		}
+
+		// Should NOT be a delete marker (permanent deletion)
+		if deleteResp.DeleteMarker != nil && *deleteResp.DeleteMarker {
+			t.Error("Expected permanent deletion, not delete marker")
+		}
+
+		// Version 1 should be gone
+		_, err = client.GetObject(ctx, &s3.GetObjectInput{
+			Bucket:    aws.String(bucketName),
+			Key:       aws.String(objectKey),
+			VersionId: aws.String(versionID1),
+		})
+		if err == nil {
+			t.Error("Expected error when getting permanently deleted version")
+		}
+
+		// Version 2 should still exist
+		getResp, err := client.GetObject(ctx, &s3.GetObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(objectKey),
+		})
+		if err != nil {
+			t.Fatalf("Failed to get version 2: %v", err)
+		}
+		defer getResp.Body.Close()
+
+		data, _ := io.ReadAll(getResp.Body)
+		if string(data) != "Version 2" {
+			t.Errorf("Expected 'Version 2', got %q", string(data))
+		}
+
+		// Cleanup
+		client.DeleteObject(ctx, &s3.DeleteObjectInput{
+			Bucket:    aws.String(bucketName),
+			Key:       aws.String(objectKey),
+			VersionId: aws.String(versionID2),
+		})
+	})
+
+	t.Run("List object versions", func(t *testing.T) {
+		objectKey := "list-versions-test.txt"
+
+		// Upload two versions
+		putResp1, _ := client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(objectKey),
+			Body:   bytes.NewReader([]byte("Version 1")),
+		})
+		versionID1 := *putResp1.VersionId
+
+		putResp2, _ := client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(objectKey),
+			Body:   bytes.NewReader([]byte("Version 2")),
+		})
+		versionID2 := *putResp2.VersionId
+
+		// Create delete marker
+		deleteResp, _ := client.DeleteObject(ctx, &s3.DeleteObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(objectKey),
+		})
+		deleteMarkerID := *deleteResp.VersionId
+
+		// List versions
+		listResp, err := client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
+			Bucket: aws.String(bucketName),
+			Prefix: aws.String(objectKey),
+		})
+		if err != nil {
+			t.Fatalf("ListObjectVersions failed: %v", err)
+		}
+
+		// Should have 2 versions
+		if len(listResp.Versions) != 2 {
+			t.Errorf("Expected 2 versions, got %d", len(listResp.Versions))
+		}
+
+		// Should have 1 delete marker
+		if len(listResp.DeleteMarkers) != 1 {
+			t.Errorf("Expected 1 delete marker, got %d", len(listResp.DeleteMarkers))
+		}
+
+		// Delete marker should be marked as latest
+		if listResp.DeleteMarkers[0].IsLatest == nil || !*listResp.DeleteMarkers[0].IsLatest {
+			t.Error("Expected delete marker to be latest")
+		}
+
+		// Verify version IDs
+		foundVersions := make(map[string]bool)
+		for _, v := range listResp.Versions {
+			foundVersions[*v.VersionId] = true
+		}
+
+		if !foundVersions[versionID1] || !foundVersions[versionID2] {
+			t.Error("Expected to find both version IDs in list")
+		}
+
+		// Cleanup
+		client.DeleteObject(ctx, &s3.DeleteObjectInput{
+			Bucket:    aws.String(bucketName),
+			Key:       aws.String(objectKey),
+			VersionId: aws.String(versionID1),
+		})
+		client.DeleteObject(ctx, &s3.DeleteObjectInput{
+			Bucket:    aws.String(bucketName),
+			Key:       aws.String(objectKey),
+			VersionId: aws.String(versionID2),
+		})
+		client.DeleteObject(ctx, &s3.DeleteObjectInput{
+			Bucket:    aws.String(bucketName),
+			Key:       aws.String(objectKey),
+			VersionId: aws.String(deleteMarkerID),
+		})
+	})
+
+	t.Run("Suspend versioning", func(t *testing.T) {
+		// Suspend versioning
+		_, err := client.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{
+			Bucket: aws.String(bucketName),
+			VersioningConfiguration: &s3types.VersioningConfiguration{
+				Status: s3types.BucketVersioningStatusSuspended,
+			},
+		})
+		if err != nil {
+			t.Fatalf("PutBucketVersioning (suspend) failed: %v", err)
+		}
+
+		// Verify suspended
+		result, err := client.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{
+			Bucket: aws.String(bucketName),
+		})
+		if err != nil {
+			t.Fatalf("GetBucketVersioning failed: %v", err)
+		}
+
+		if result.Status != s3types.BucketVersioningStatusSuspended {
+			t.Errorf("Expected versioning status Suspended, got %v", result.Status)
+		}
+
+		// Upload object after suspension (should have null version)
+		putResp, _ := client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String("suspended-test.txt"),
+			Body:   bytes.NewReader([]byte("Suspended version")),
+		})
+
+		if putResp.VersionId != nil && *putResp.VersionId != "null" {
+			t.Errorf("Expected null version ID after suspension, got %v", putResp.VersionId)
+		}
+
+		// Cleanup
+		client.DeleteObject(ctx, &s3.DeleteObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String("suspended-test.txt"),
+		})
+	})
+}

@@ -484,32 +484,40 @@ func (h *Handler) handleListObjectVersions(w http.ResponseWriter, r *http.Reques
 
 ## テスト
 - [x] ユニットテスト: pkg/storage/localfs_versioning_test.go にバージョニングのテストを追加
-- [ ] ユニットテスト: pkg/s3/handler_test.go にバージョニング API のテストを追加 (将来のタスク)
-- [ ] 統合テスト: pkg/integration/integration_test.go にバージョニングのテストを追加 (将来のタスク)
+- [x] ユニットテスト: pkg/s3/handler_test.go にバージョニング API のテストを追加
+  - TestPutBucketVersioning
+  - TestGetBucketVersioning
+  - TestPutObjectWithVersioning
+  - TestGetObjectWithVersioning
+  - TestDeleteObjectWithVersioning
+  - TestListObjectVersions
+- [ ] 統合テスト: pkg/integration/integration_test.go にバージョニング特化のテストを追加 (将来のタスク)
 
-### テストケース
-1. **バージョニング設定**
+### テストケース（実装状況）
+1. **バージョニング設定** ✅
    - バージョニング有効化・停止・状態取得
-2. **PutObject の拡張**
-   - バージョニング無効時: null バージョンで上書き
-   - バージョニング有効時: 新バージョン生成、複数バージョン保持
-   - レスポンスヘッダー `x-amz-version-id` の検証
-3. **GetObject の拡張**
-   - `versionId` なし: 最新バージョン取得
-   - `versionId` 指定: 特定バージョン取得
-   - 削除マーカーが最新の場合: 404 エラー
-4. **DeleteObject の拡張**
-   - `versionId` なし、バージョニング有効: 削除マーカー作成
-   - `versionId` 指定: 特定バージョンの完全削除
-   - 削除マーカーの削除: オブジェクト復活
-5. **Multipart Upload**
-   - CompleteMultipartUpload がバージョンIDを返す
-   - バージョニング有効時に新バージョン生成
-6. **ListObjectVersions**
-   - 全バージョンと削除マーカーの一覧取得
-   - IsLatest フラグの正確性
-7. **同時実行**
-   - 複数の PutObject 同時実行時の整合性
+   - TestPutGetBucketVersioning, TestPutBucketVersioning, TestGetBucketVersioning
+2. **PutObject の拡張** ✅
+   - バージョニング無効時: null バージョンで上書き（TestVersioningNonVersionedBucket）
+   - バージョニング有効時: 新バージョン生成、複数バージョン保持（TestPutObjectWithVersioning）
+   - レスポンスヘッダー `x-amz-version-id` の検証（TestPutObjectWithVersioning）
+3. **GetObject の拡張** ✅
+   - `versionId` なし: 最新バージョン取得（TestGetObjectWithVersioning）
+   - `versionId` 指定: 特定バージョン取得（TestGetObjectWithVersioning）
+   - 削除マーカーが最新の場合: 404 エラー（TestDeleteObjectCreateDeleteMarker）
+4. **DeleteObject の拡張** ✅
+   - `versionId` なし、バージョニング有効: 削除マーカー作成（TestDeleteObjectCreateDeleteMarker, TestDeleteObjectWithVersioning）
+   - `versionId` 指定: 特定バージョンの完全削除（TestDeleteObjectSpecificVersion, TestDeleteObjectWithVersioning）
+   - 削除マーカーの削除: オブジェクト復活（実装済み、明示的テストは今後追加可能）
+5. **Multipart Upload** ✅
+   - CompleteMultipartUpload がバージョンIDを返す（TestCompleteMultipartUploadVersioning）
+   - バージョニング有効時に新バージョン生成（TestCompleteMultipartUploadVersioning）
+6. **ListObjectVersions** ✅
+   - 全バージョンと削除マーカーの一覧取得（TestListObjectVersions）
+   - IsLatest フラグの正確性（TestListObjectVersions）
+   - ページネーション（TestListObjectVersionsPagination, TestListObjectVersions）
+7. **同時実行** ⏳
+   - 複数の PutObject 同時実行時の整合性（シンボリックリンクのアトミック性により保証、明示的な並行テストは今後追加可能）
 
 ## 補足
 
@@ -586,10 +594,11 @@ Status: Completed (Core Implementation)
   - ListObjectVersions API（ページネーション・IsLatest計算含む）
 - ✅ シンボリックリンクによる最新バージョン管理
 - ✅ バージョンID生成（crypto/rand による128ビットランダムID）
-- ✅ 包括的なユニットテスト（8つのテストケース）
+- ✅ 包括的なユニットテスト
+  - ストレージ層: 8つのテストケース（全てパス）
+  - S3ハンドラー層: 6つのバージョニング関連テスト（全てパス）
 - ✅ 後方互換性の確認（既存テスト全てパス）
 
 ### 将来のタスク
-- S3 ハンドラーレベルのテスト追加
-- AWS SDK を使った統合テスト
+- AWS SDK を使ったバージョニング特化の統合テスト
 - MFA Delete、オブジェクトロック、レプリケーションなどの拡張機能

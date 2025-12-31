@@ -563,6 +563,7 @@ func (fs *LocalFS) GetObject(bucket, key string, versionID string) (io.ReadClose
 		Size:           vMeta.Size,
 		LastModified:   fileInfo.ModTime().UTC(),
 		CustomMetadata: vMeta.Metadata,
+		VersionID:      vMeta.VersionID,
 	}
 
 	return file, metadata, nil
@@ -593,14 +594,78 @@ func (fs *LocalFS) GetObjectRange(bucket, key string, versionID string, rangeInf
 		return nil, nil, storageerrors.ErrBucketNotFound
 	}
 
-	// Load metadata first
-	metadata, err := fs.loadMetadata(bucket, key)
+	// Check versioning status
+	versioningStatus, err := fs.GetBucketVersioning(bucket)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	objectPath := fs.getObjectPath(bucket, key)
-	file, err := os.Open(objectPath)
+	var dataPath string
+	var metadata *ObjectMetadata
+
+	// Determine which version to retrieve
+	if versioningStatus == VersioningUnversioned && versionID == "" {
+		// Non-versioned bucket - use regular path
+		dataPath = fs.getObjectPath(bucket, key)
+		metadata, err = fs.loadMetadata(bucket, key)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		// Versioned bucket
+		var targetDir string
+		if versionID == "" {
+			// Get latest version via symlink
+			linkPath := fs.getObjectPath(bucket, key)
+			target, err := os.Readlink(linkPath)
+			if err != nil {
+				if os.IsNotExist(err) {
+					return nil, nil, storageerrors.ErrObjectNotFound
+				}
+				return nil, nil, fmt.Errorf("failed to read symlink: %w", err)
+			}
+			targetDir = target
+		} else {
+			// Get specific version
+			targetDir = fs.versionedObjectPath(bucket, key, versionID)
+		}
+
+		// Check if this is a delete marker
+		dataPath = filepath.Join(targetDir, "data")
+		if _, err := os.Stat(dataPath); os.IsNotExist(err) {
+			// No data file means it's a delete marker
+			return nil, nil, storageerrors.ErrObjectNotFound
+		}
+
+		// Load version metadata
+		metaPath := filepath.Join(targetDir, ".meta")
+		metaData, err := os.ReadFile(metaPath)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to read version metadata: %w", err)
+		}
+
+		var vMeta VersionMetadata
+		if err := json.Unmarshal(metaData, &vMeta); err != nil {
+			return nil, nil, fmt.Errorf("failed to unmarshal version metadata: %w", err)
+		}
+
+		// Get file info for last modified time
+		fileInfo, err := os.Stat(dataPath)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to stat object: %w", err)
+		}
+
+		metadata = &ObjectMetadata{
+			ContentType:    vMeta.ContentType,
+			ETag:           vMeta.ETag,
+			Size:           vMeta.Size,
+			LastModified:   fileInfo.ModTime().UTC(),
+			CustomMetadata: vMeta.Metadata,
+			VersionID:      vMeta.VersionID,
+		}
+	}
+
+	file, err := os.Open(dataPath)
 	if os.IsNotExist(err) {
 		return nil, nil, storageerrors.ErrObjectNotFound
 	}
@@ -653,7 +718,69 @@ func (fs *LocalFS) HeadObject(bucket, key string, versionID string) (*ObjectMeta
 		return nil, storageerrors.ErrBucketNotFound
 	}
 
-	return fs.loadMetadata(bucket, key)
+	// Check versioning status
+	versioningStatus, err := fs.GetBucketVersioning(bucket)
+	if err != nil {
+		return nil, err
+	}
+
+	// Determine which version to retrieve
+	if versioningStatus == VersioningUnversioned && versionID == "" {
+		// Non-versioned bucket - use regular metadata
+		return fs.loadMetadata(bucket, key)
+	}
+
+	// Versioned bucket
+	var targetDir string
+	if versionID == "" {
+		// Get latest version via symlink
+		linkPath := fs.getObjectPath(bucket, key)
+		target, err := os.Readlink(linkPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil, storageerrors.ErrObjectNotFound
+			}
+			return nil, fmt.Errorf("failed to read symlink: %w", err)
+		}
+		targetDir = target
+	} else {
+		// Get specific version
+		targetDir = fs.versionedObjectPath(bucket, key, versionID)
+	}
+
+	// Check if this is a delete marker
+	dataPath := filepath.Join(targetDir, "data")
+	if _, err := os.Stat(dataPath); os.IsNotExist(err) {
+		// No data file means it's a delete marker
+		return nil, storageerrors.ErrObjectNotFound
+	}
+
+	// Load version metadata
+	metaPath := filepath.Join(targetDir, ".meta")
+	metaData, err := os.ReadFile(metaPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read version metadata: %w", err)
+	}
+
+	var vMeta VersionMetadata
+	if err := json.Unmarshal(metaData, &vMeta); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal version metadata: %w", err)
+	}
+
+	// Get file info for last modified time
+	fileInfo, err := os.Stat(dataPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to stat object: %w", err)
+	}
+
+	return &ObjectMetadata{
+		ContentType:    vMeta.ContentType,
+		ETag:           vMeta.ETag,
+		Size:           vMeta.Size,
+		LastModified:   fileInfo.ModTime().UTC(),
+		CustomMetadata: vMeta.Metadata,
+		VersionID:      vMeta.VersionID,
+	}, nil
 }
 
 // DeleteObject deletes an object
@@ -1691,6 +1818,12 @@ func (fs *LocalFS) ListObjectVersions(bucket, prefix, keyMarker, versionIDMarker
 			return nil
 		}
 
+		// Use .meta file's modification time for accurate version ordering
+		metaInfo, err := os.Stat(metaPath)
+		if err != nil {
+			return nil
+		}
+
 		// Check if data file exists to determine if it's a delete marker
 		dataPath := filepath.Join(path, "data")
 		_, dataErr := os.Stat(dataPath)
@@ -1700,7 +1833,7 @@ func (fs *LocalFS) ListObjectVersions(bucket, prefix, keyMarker, versionIDMarker
 			key:            key,
 			versionID:      versionID,
 			isDeleteMarker: isDeleteMarker,
-			lastModified:   info.ModTime().UTC(),
+			lastModified:   metaInfo.ModTime().UTC(),
 		}
 
 		if isDeleteMarker {
@@ -1713,6 +1846,8 @@ func (fs *LocalFS) ListObjectVersions(bucket, prefix, keyMarker, versionIDMarker
 			entry.deleteInfo = &VersionInfo{
 				VersionID:      versionID,
 				IsDeleteMarker: true,
+				Key:            key,
+				LastModified:   metaInfo.ModTime().UTC(),
 			}
 		} else {
 			// This is a regular version
@@ -1721,8 +1856,6 @@ func (fs *LocalFS) ListObjectVersions(bucket, prefix, keyMarker, versionIDMarker
 				return nil
 			}
 
-			fileInfo, _ := os.Stat(dataPath)
-
 			entry.objectInfo = &ObjectInfo{
 				Key:       key,
 				VersionID: versionID,
@@ -1730,7 +1863,7 @@ func (fs *LocalFS) ListObjectVersions(bucket, prefix, keyMarker, versionIDMarker
 					Size:         vMeta.Size,
 					ETag:         vMeta.ETag,
 					ContentType:  vMeta.ContentType,
-					LastModified: fileInfo.ModTime().UTC(),
+					LastModified: metaInfo.ModTime().UTC(),
 				},
 			}
 		}
@@ -1751,12 +1884,21 @@ func (fs *LocalFS) ListObjectVersions(bucket, prefix, keyMarker, versionIDMarker
 		return entries[i].lastModified.After(entries[j].lastModified)
 	})
 
-	// Determine IsLatest for each key
+	// Determine IsLatest for each key by following the symlinks
+	// (more reliable than timestamps which can be identical in rapid operations)
 	latestVersions := make(map[string]string)
 	for _, entry := range entries {
 		if _, exists := latestVersions[entry.key]; !exists {
-			// This is the first (latest) version we encounter for this key
-			latestVersions[entry.key] = entry.versionID
+			// Check what the symlink points to for this key
+			linkPath := fs.getObjectPath(bucket, entry.key)
+			if target, err := os.Readlink(linkPath); err == nil {
+				// Extract version ID from symlink target
+				versionID := filepath.Base(target)
+				latestVersions[entry.key] = versionID
+			} else {
+				// No symlink exists, fall back to first entry (newest by timestamp)
+				latestVersions[entry.key] = entry.versionID
+			}
 		}
 	}
 
