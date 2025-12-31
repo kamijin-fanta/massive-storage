@@ -139,13 +139,36 @@ func (h *Handler) handleBucketOperation(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
+	// Check for unsupported query parameters
+	unsupportedParams := []string{
+		"versioning", "acl", "cors", "website", "logging", "policy",
+		"location", "lifecycle", "replication", "tagging", "requestPayment",
+		"analytics", "metrics", "inventory", "encryption", "accelerate",
+		"notification", "object-lock", "intelligent-tiering", "ownership-controls",
+	}
+
+	for _, param := range unsupportedParams {
+		if _, exists := query[param]; exists {
+			WriteErrorResponse(w, ErrCodeNotImplemented, "/"+bucket)
+			return
+		}
+	}
+
 	switch r.Method {
 	case http.MethodHead:
 		// HeadBucket
 		h.handleHeadBucket(w, r, bucket)
 	case http.MethodGet:
-		// ListObjectsV2
-		h.handleListObjectsV2(w, r, bucket)
+		// Validate list-type parameter for ListObjectsV2
+		listType := query.Get("list-type")
+		if listType == "2" {
+			h.handleListObjectsV2(w, r, bucket)
+		} else if listType == "" || listType == "1" {
+			// ListObjects v1 is not implemented
+			WriteErrorResponse(w, ErrCodeNotImplemented, "/"+bucket)
+		} else {
+			WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket)
+		}
 	case http.MethodPut:
 		// CreateBucket
 		h.handleCreateBucket(w, r, bucket)
@@ -315,7 +338,13 @@ func (h *Handler) handleObjectOperation(w http.ResponseWriter, r *http.Request, 
 	query := r.URL.Query()
 
 	// Check for multipart upload operations
-	if _, hasUploads := query["uploads"]; hasUploads {
+	if uploadsValues, hasUploads := query["uploads"]; hasUploads {
+		// uploads parameter should have no value
+		if len(uploadsValues) > 1 || (len(uploadsValues) == 1 && uploadsValues[0] != "") {
+			WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket+"/"+key)
+			return
+		}
+
 		// InitiateMultipartUpload
 		if r.Method == http.MethodPost {
 			h.handleInitiateMultipartUpload(w, r, bucket, key)
@@ -325,29 +354,51 @@ func (h *Handler) handleObjectOperation(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	uploadID := query.Get("uploadId")
-	if uploadID != "" {
+	// Check if uploadId parameter exists
+	if _, hasUploadId := query["uploadId"]; hasUploadId {
+		uploadID := query.Get("uploadId")
 		partNumberStr := query.Get("partNumber")
 
-		if partNumberStr != "" {
+		// Check if partNumber parameter exists
+		if _, hasPartNumber := query["partNumber"]; hasPartNumber {
 			// UploadPart
 			if r.Method == http.MethodPut {
 				h.handleUploadPart(w, r, bucket, key, uploadID, partNumberStr)
 				return
 			}
+			WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket+"/"+key)
+			return
 		} else {
-			// CompleteMultipartUpload or AbortMultipartUpload
+			// Operations without partNumber
 			switch r.Method {
+			case http.MethodGet:
+				// ListParts operation
+				h.handleListParts(w, r, bucket, key, uploadID)
+				return
 			case http.MethodPost:
 				h.handleCompleteMultipartUpload(w, r, bucket, key, uploadID)
 				return
 			case http.MethodDelete:
 				h.handleAbortMultipartUpload(w, r, bucket, key, uploadID)
 				return
+			default:
+				WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket+"/"+key)
+				return
 			}
 		}
-		WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket+"/"+key)
-		return
+	}
+
+	// Check for unsupported query parameters
+	unsupportedParams := []string{
+		"acl", "tagging", "torrent", "restore", "select", "select-type",
+		"retention", "legal-hold", "attributes",
+	}
+
+	for _, param := range unsupportedParams {
+		if _, exists := query[param]; exists {
+			WriteErrorResponse(w, ErrCodeNotImplemented, "/"+bucket+"/"+key)
+			return
+		}
 	}
 
 	// Regular object operations
@@ -751,6 +802,12 @@ func (h *Handler) handleInitiateMultipartUpload(w http.ResponseWriter, r *http.R
 
 // handleUploadPart handles PUT /{bucket}/{key}?uploadId=...&partNumber=...
 func (h *Handler) handleUploadPart(w http.ResponseWriter, r *http.Request, bucket, key, uploadID, partNumberStr string) {
+	// Validate parameters are not empty
+	if uploadID == "" || partNumberStr == "" {
+		WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket+"/"+key)
+		return
+	}
+
 	// Parse part number
 	partNumber, err := strconv.Atoi(partNumberStr)
 	if err != nil || partNumber < 1 || partNumber > 10000 {
@@ -855,6 +912,12 @@ func (h *Handler) handleUploadPart(w http.ResponseWriter, r *http.Request, bucke
 
 // handleCompleteMultipartUpload handles POST /{bucket}/{key}?uploadId=...
 func (h *Handler) handleCompleteMultipartUpload(w http.ResponseWriter, r *http.Request, bucket, key, uploadID string) {
+	// Validate uploadID is not empty
+	if uploadID == "" {
+		WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket+"/"+key)
+		return
+	}
+
 	// Parse request body
 	var req CompleteMultipartUpload
 	if err := xml.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -898,6 +961,12 @@ func (h *Handler) handleCompleteMultipartUpload(w http.ResponseWriter, r *http.R
 
 // handleAbortMultipartUpload handles DELETE /{bucket}/{key}?uploadId=...
 func (h *Handler) handleAbortMultipartUpload(w http.ResponseWriter, r *http.Request, bucket, key, uploadID string) {
+	// Validate uploadID is not empty
+	if uploadID == "" {
+		WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket+"/"+key)
+		return
+	}
+
 	err := h.storage.AbortMultipartUpload(bucket, key, uploadID)
 	if err != nil {
 		errCode := ConvertStorageError(err)
@@ -906,4 +975,17 @@ func (h *Handler) handleAbortMultipartUpload(w http.ResponseWriter, r *http.Requ
 	}
 
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleListParts handles GET /{bucket}/{key}?uploadId=xxx
+func (h *Handler) handleListParts(w http.ResponseWriter, r *http.Request, bucket, key, uploadID string) {
+	// Validate uploadID is not empty
+	if uploadID == "" {
+		WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket+"/"+key)
+		return
+	}
+
+	// TODO: Implement ListParts
+	// For now, return NotImplemented
+	WriteErrorResponse(w, ErrCodeNotImplemented, "/"+bucket+"/"+key)
 }

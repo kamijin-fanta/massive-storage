@@ -161,6 +161,13 @@ var (
 		Message:    "The XML you provided was not well-formed or did not validate against our published schema",
 		HTTPStatus: http.StatusBadRequest,
 	}
+
+	// ErrCodeNotImplemented - functionality not implemented
+	ErrCodeNotImplemented = S3ErrorCode{
+		Code:       "NotImplemented",
+		Message:    "A header you provided implies functionality that is not implemented",
+		HTTPStatus: http.StatusNotImplemented,
+	}
 )
 
 // WriteErrorResponse writes an S3-compatible error response

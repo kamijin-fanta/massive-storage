@@ -1434,3 +1434,280 @@ func TestDeleteObjectsMixedSuccessAndErrors(t *testing.T) {
 		t.Errorf("Expected 0 errors, got %d", len(result.Error))
 	}
 }
+
+// TestListObjectsV2QueryParameterValidation tests list-type parameter validation
+func TestListObjectsV2QueryParameterValidation(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	// Create test bucket
+	bucket := "test-bucket"
+	req := httptest.NewRequest(http.MethodPut, "/"+bucket, nil)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	tests := []struct {
+		name           string
+		queryParams    string
+		expectedStatus int
+		expectedError  string
+	}{
+		{
+			name:           "valid list-type=2",
+			queryParams:    "list-type=2",
+			expectedStatus: http.StatusOK,
+		},
+		{
+			name:           "missing list-type parameter",
+			queryParams:    "",
+			expectedStatus: http.StatusNotImplemented,
+			expectedError:  "NotImplemented",
+		},
+		{
+			name:           "list-type=1",
+			queryParams:    "list-type=1",
+			expectedStatus: http.StatusNotImplemented,
+			expectedError:  "NotImplemented",
+		},
+		{
+			name:           "invalid list-type value",
+			queryParams:    "list-type=3",
+			expectedStatus: http.StatusBadRequest,
+			expectedError:  "InvalidArgument",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			url := "/" + bucket
+			if tt.queryParams != "" {
+				url += "?" + tt.queryParams
+			}
+
+			req := httptest.NewRequest(http.MethodGet, url, nil)
+			w := httptest.NewRecorder()
+
+			handler.ServeHTTP(w, req)
+
+			if w.Code != tt.expectedStatus {
+				t.Errorf("Expected status %d, got %d: %s", tt.expectedStatus, w.Code, w.Body.String())
+			}
+
+			if tt.expectedError != "" {
+				var errorResp ErrorResponse
+				if err := xml.Unmarshal(w.Body.Bytes(), &errorResp); err != nil {
+					t.Fatalf("Failed to parse error response: %v", err)
+				}
+				if errorResp.Code != tt.expectedError {
+					t.Errorf("Expected error code %s, got %s", tt.expectedError, errorResp.Code)
+				}
+			}
+		})
+	}
+}
+
+// TestUnsupportedBucketQueryParameters tests unsupported bucket operation query parameters
+func TestUnsupportedBucketQueryParameters(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	// Create test bucket
+	bucket := "test-bucket"
+	req := httptest.NewRequest(http.MethodPut, "/"+bucket, nil)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	unsupportedParams := []string{
+		"versioning", "acl", "cors", "website", "logging", "policy",
+		"location", "lifecycle", "replication", "tagging", "requestPayment",
+		"analytics", "metrics", "inventory", "encryption", "accelerate",
+		"notification", "object-lock", "intelligent-tiering", "ownership-controls",
+	}
+
+	for _, param := range unsupportedParams {
+		t.Run("bucket_"+param, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/"+bucket+"?"+param, nil)
+			w := httptest.NewRecorder()
+
+			handler.ServeHTTP(w, req)
+
+			if w.Code != http.StatusNotImplemented {
+				t.Errorf("Expected status %d for ?%s, got %d: %s", http.StatusNotImplemented, param, w.Code, w.Body.String())
+			}
+
+			var errorResp ErrorResponse
+			if err := xml.Unmarshal(w.Body.Bytes(), &errorResp); err != nil {
+				t.Fatalf("Failed to parse error response: %v", err)
+			}
+			if errorResp.Code != "NotImplemented" {
+				t.Errorf("Expected error code NotImplemented, got %s", errorResp.Code)
+			}
+		})
+	}
+}
+
+// TestUnsupportedObjectQueryParameters tests unsupported object operation query parameters
+func TestUnsupportedObjectQueryParameters(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	// Create test bucket
+	bucket := "test-bucket"
+	req := httptest.NewRequest(http.MethodPut, "/"+bucket, nil)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	// Create test object
+	key := "test-key"
+	req = httptest.NewRequest(http.MethodPut, "/"+bucket+"/"+key, strings.NewReader("test content"))
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	unsupportedParams := []string{
+		"acl", "tagging", "torrent", "restore", "select", "select-type",
+		"retention", "legal-hold", "attributes",
+	}
+
+	for _, param := range unsupportedParams {
+		t.Run("object_"+param, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/"+bucket+"/"+key+"?"+param, nil)
+			w := httptest.NewRecorder()
+
+			handler.ServeHTTP(w, req)
+
+			if w.Code != http.StatusNotImplemented {
+				t.Errorf("Expected status %d for ?%s, got %d: %s", http.StatusNotImplemented, param, w.Code, w.Body.String())
+			}
+
+			var errorResp ErrorResponse
+			if err := xml.Unmarshal(w.Body.Bytes(), &errorResp); err != nil {
+				t.Fatalf("Failed to parse error response: %v", err)
+			}
+			if errorResp.Code != "NotImplemented" {
+				t.Errorf("Expected error code NotImplemented, got %s", errorResp.Code)
+			}
+		})
+	}
+}
+
+// TestMultipartUploadParameterValidation tests multipart upload parameter validation
+func TestMultipartUploadParameterValidation(t *testing.T) {
+	handler, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	// Create test bucket
+	bucket := "test-bucket"
+	req := httptest.NewRequest(http.MethodPut, "/"+bucket, nil)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	key := "test-key"
+
+	// Start a multipart upload
+	req = httptest.NewRequest(http.MethodPost, "/"+bucket+"/"+key+"?uploads", nil)
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Failed to initiate multipart upload: %d", w.Code)
+	}
+
+	var initResult InitiateMultipartUploadResult
+	if err := xml.Unmarshal(w.Body.Bytes(), &initResult); err != nil {
+		t.Fatalf("Failed to parse initiate response: %v", err)
+	}
+	uploadID := initResult.UploadID
+
+	// Upload a part for testing
+	partContent := strings.NewReader("test part content")
+	req = httptest.NewRequest(http.MethodPut, "/"+bucket+"/"+key+"?uploadId="+uploadID+"&partNumber=1", partContent)
+	req.ContentLength = int64(partContent.Len())
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	tests := []struct {
+		name           string
+		method         string
+		url            string
+		body           string
+		expectedStatus int
+		expectedError  string
+	}{
+		{
+			name:           "empty uploadId for UploadPart",
+			method:         http.MethodPut,
+			url:            "/" + bucket + "/" + key + "?uploadId=&partNumber=1",
+			expectedStatus: http.StatusBadRequest,
+			expectedError:  "InvalidArgument",
+		},
+		{
+			name:           "empty partNumber for UploadPart",
+			method:         http.MethodPut,
+			url:            "/" + bucket + "/" + key + "?uploadId=" + uploadID + "&partNumber=",
+			expectedStatus: http.StatusBadRequest,
+			expectedError:  "InvalidArgument",
+		},
+		{
+			name:           "empty uploadId for CompleteMultipartUpload",
+			method:         http.MethodPost,
+			url:            "/" + bucket + "/" + key + "?uploadId=",
+			body:           `<CompleteMultipartUpload></CompleteMultipartUpload>`,
+			expectedStatus: http.StatusBadRequest,
+			expectedError:  "InvalidArgument",
+		},
+		{
+			name:           "empty uploadId for AbortMultipartUpload",
+			method:         http.MethodDelete,
+			url:            "/" + bucket + "/" + key + "?uploadId=",
+			expectedStatus: http.StatusBadRequest,
+			expectedError:  "InvalidArgument",
+		},
+		{
+			name:           "uploads parameter with value",
+			method:         http.MethodPost,
+			url:            "/" + bucket + "/" + key + "?uploads=invalid",
+			expectedStatus: http.StatusBadRequest,
+			expectedError:  "InvalidArgument",
+		},
+		{
+			name:           "ListParts returns NotImplemented",
+			method:         http.MethodGet,
+			url:            "/" + bucket + "/" + key + "?uploadId=" + uploadID,
+			expectedStatus: http.StatusNotImplemented,
+			expectedError:  "NotImplemented",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var reqBody io.Reader
+			if tt.body != "" {
+				reqBody = strings.NewReader(tt.body)
+			} else if tt.method == http.MethodPut {
+				reqBody = strings.NewReader("test content")
+			}
+
+			req := httptest.NewRequest(tt.method, tt.url, reqBody)
+			w := httptest.NewRecorder()
+
+			handler.ServeHTTP(w, req)
+
+			if w.Code != tt.expectedStatus {
+				t.Errorf("Expected status %d, got %d: %s", tt.expectedStatus, w.Code, w.Body.String())
+			}
+
+			if tt.expectedError != "" {
+				var errorResp ErrorResponse
+				if err := xml.Unmarshal(w.Body.Bytes(), &errorResp); err != nil {
+					t.Fatalf("Failed to parse error response: %v", err)
+				}
+				if errorResp.Code != tt.expectedError {
+					t.Errorf("Expected error code %s, got %s", tt.expectedError, errorResp.Code)
+				}
+			}
+		})
+	}
+
+	// Clean up - abort the multipart upload
+	handler.storage.AbortMultipartUpload(bucket, key, uploadID)
+}
