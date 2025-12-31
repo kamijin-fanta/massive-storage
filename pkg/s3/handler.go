@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/kamijin-fanta/massive-storage/pkg/checksum"
 	"github.com/kamijin-fanta/massive-storage/pkg/chunked"
@@ -985,7 +986,69 @@ func (h *Handler) handleListParts(w http.ResponseWriter, r *http.Request, bucket
 		return
 	}
 
-	// TODO: Implement ListParts
-	// For now, return NotImplemented
-	WriteErrorResponse(w, ErrCodeNotImplemented, "/"+bucket+"/"+key)
+	query := r.URL.Query()
+
+	// Parse max-parts parameter (default: 1000, max: 1000)
+	maxParts := 1000
+	if maxPartsStr := query.Get("max-parts"); maxPartsStr != "" {
+		if parsed, err := strconv.Atoi(maxPartsStr); err == nil && parsed > 0 {
+			maxParts = parsed
+			if maxParts > 1000 {
+				maxParts = 1000
+			}
+		}
+	}
+
+	// Parse part-number-marker parameter (default: 0)
+	partNumberMarker := 0
+	if markerStr := query.Get("part-number-marker"); markerStr != "" {
+		if parsed, err := strconv.Atoi(markerStr); err == nil && parsed >= 0 {
+			partNumberMarker = parsed
+		}
+	}
+
+	// Get parts from storage
+	parts, isTruncated, err := h.storage.ListParts(bucket, key, uploadID, partNumberMarker, maxParts)
+	if err != nil {
+		errCode := ConvertStorageError(err)
+		WriteErrorResponse(w, errCode, "/"+bucket+"/"+key)
+		return
+	}
+
+	// Build response
+	result := ListPartsResult{
+		Xmlns:            "http://s3.amazonaws.com/doc/2006-03-01/",
+		Bucket:           bucket,
+		Key:              key,
+		UploadId:         uploadID,
+		StorageClass:     "STANDARD",
+		PartNumberMarker: partNumberMarker,
+		MaxParts:         maxParts,
+		IsTruncated:      isTruncated,
+		Parts:            make([]Part, len(parts)),
+	}
+
+	// Set Initiator and Owner (simple implementation)
+	result.Initiator = Owner{ID: "anonymous", DisplayName: "anonymous"}
+	result.Owner = Owner{ID: "anonymous", DisplayName: "anonymous"}
+
+	// Convert part info to XML parts
+	for i, part := range parts {
+		result.Parts[i] = Part{
+			PartNumber:   part.PartNumber,
+			LastModified: part.LastModified.UTC().Format(time.RFC3339),
+			ETag:         "\"" + part.ETag + "\"",
+			Size:         part.Size,
+		}
+	}
+
+	// Set NextPartNumberMarker if truncated
+	if isTruncated && len(parts) > 0 {
+		result.NextPartNumberMarker = parts[len(parts)-1].PartNumber
+	}
+
+	// Return XML response
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusOK)
+	xml.NewEncoder(w).Encode(result)
 }

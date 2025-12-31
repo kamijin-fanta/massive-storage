@@ -934,3 +934,95 @@ func (fs *LocalFS) AbortMultipartUpload(bucket, key, uploadID string) error {
 
 	return nil
 }
+
+// ListParts lists uploaded parts for a multipart upload
+func (fs *LocalFS) ListParts(bucket, key, uploadID string, partNumberMarker int, maxParts int) ([]PartInfo, bool, error) {
+	if err := validateBucketName(bucket); err != nil {
+		return nil, false, err
+	}
+	if err := validateObjectKey(key); err != nil {
+		return nil, false, err
+	}
+	if err := validateUploadID(uploadID); err != nil {
+		return nil, false, err
+	}
+
+	// Check if bucket exists
+	exists, err := fs.BucketExists(bucket)
+	if err != nil {
+		return nil, false, err
+	}
+	if !exists {
+		return nil, false, storageerrors.ErrBucketNotFound
+	}
+
+	// Verify session exists
+	sessionPath := fs.getUploadSessionPath(bucket, uploadID)
+	if _, err := os.Stat(sessionPath); os.IsNotExist(err) {
+		return nil, false, storageerrors.ErrNoSuchUpload
+	}
+
+	// Get parts directory
+	partsDir := filepath.Join(fs.getUploadPath(bucket, uploadID), "parts")
+	if _, err := os.Stat(partsDir); os.IsNotExist(err) {
+		// No parts uploaded yet
+		return []PartInfo{}, false, nil
+	}
+
+	// Read parts directory
+	entries, err := os.ReadDir(partsDir)
+	if err != nil {
+		return nil, false, fmt.Errorf("failed to read parts directory: %w", err)
+	}
+
+	// Collect part metadata
+	var parts []PartInfo
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+
+		// Only process metadata files
+		if !strings.HasSuffix(entry.Name(), ".metadata.json") {
+			continue
+		}
+
+		// Load part metadata
+		metadataPath := filepath.Join(partsDir, entry.Name())
+		metadataData, err := os.ReadFile(metadataPath)
+		if err != nil {
+			continue
+		}
+
+		var partInfo PartInfo
+		if err := json.Unmarshal(metadataData, &partInfo); err != nil {
+			continue
+		}
+
+		// Filter by part number marker
+		if partInfo.PartNumber <= partNumberMarker {
+			continue
+		}
+
+		parts = append(parts, partInfo)
+	}
+
+	// Sort by part number
+	// Sort parts by part number
+	for i := 0; i < len(parts); i++ {
+		for j := i + 1; j < len(parts); j++ {
+			if parts[i].PartNumber > parts[j].PartNumber {
+				parts[i], parts[j] = parts[j], parts[i]
+			}
+		}
+	}
+
+	// Apply pagination
+	isTruncated := false
+	if len(parts) > maxParts {
+		parts = parts[:maxParts]
+		isTruncated = true
+	}
+
+	return parts, isTruncated, nil
+}

@@ -98,4 +98,5 @@ type Storage interface {
 	UploadPart(bucket, key, uploadID string, partNumber int, data io.Reader) (*PartInfo, error)
 	CompleteMultipartUpload(bucket, key, uploadID string, parts []CompletedPart) (*ObjectMetadata, error)
 	AbortMultipartUpload(bucket, key, uploadID string) error
+	ListParts(bucket, key, uploadID string, partNumberMarker int, maxParts int) ([]PartInfo, bool, error)
 }

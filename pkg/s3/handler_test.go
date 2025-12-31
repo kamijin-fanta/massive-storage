@@ -1669,13 +1669,6 @@ func TestMultipartUploadParameterValidation(t *testing.T) {
 			expectedStatus: http.StatusBadRequest,
 			expectedError:  "InvalidArgument",
 		},
-		{
-			name:           "ListParts returns NotImplemented",
-			method:         http.MethodGet,
-			url:            "/" + bucket + "/" + key + "?uploadId=" + uploadID,
-			expectedStatus: http.StatusNotImplemented,
-			expectedError:  "NotImplemented",
-		},
 	}
 
 	for _, tt := range tests {

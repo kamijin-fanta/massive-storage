@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"hash/crc64"
 	"io"
@@ -1533,4 +1534,264 @@ func TestDeleteObjectsIntegration(t *testing.T) {
 	client.DeleteBucket(ctx, &s3.DeleteBucketInput{
 		Bucket: aws.String(bucketName),
 	})
+}
+
+func TestListPartsIntegration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping integration test in short mode")
+	}
+
+	ctx := context.Background()
+	ts := setupTestServer(t)
+	defer ts.cleanup()
+
+	// Create AWS S3 client
+	client := s3.New(s3.Options{
+		BaseEndpoint: aws.String("http://" + ts.endpoint),
+		Region:       "us-east-1",
+		Credentials:  credentials.NewStaticCredentialsProvider("test-access-key", "test-secret-key", ""),
+		UsePathStyle: true,
+	})
+
+	bucketName := "test-list-parts-bucket"
+
+	// Create bucket
+	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{
+		Bucket: aws.String(bucketName),
+	})
+	if err != nil {
+		t.Fatalf("CreateBucket failed: %v", err)
+	}
+
+	t.Run("ListParts with multiple parts", func(t *testing.T) {
+		key := "multipart-test.txt"
+
+		// Initiate multipart upload
+		createResult, err := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(key),
+		})
+		if err != nil {
+			t.Fatalf("CreateMultipartUpload failed: %v", err)
+		}
+
+		uploadID := createResult.UploadId
+
+		// Upload 5 parts (each part must be at least 5MB except the last one)
+		var uploadedParts []s3types.CompletedPart
+		partSize := 5 * 1024 * 1024 // 5MB
+		for i := 1; i <= 5; i++ {
+			partData := make([]byte, partSize)
+			for j := 0; j < partSize; j++ {
+				partData[j] = byte((i + j) % 256)
+			}
+			uploadResult, err := client.UploadPart(ctx, &s3.UploadPartInput{
+				Bucket:     aws.String(bucketName),
+				Key:        aws.String(key),
+				UploadId:   uploadID,
+				PartNumber: aws.Int32(int32(i)),
+				Body:       bytes.NewReader(partData),
+			})
+			if err != nil {
+				t.Fatalf("UploadPart %d failed: %v", i, err)
+			}
+
+			uploadedParts = append(uploadedParts, s3types.CompletedPart{
+				PartNumber: aws.Int32(int32(i)),
+				ETag:       uploadResult.ETag,
+			})
+		}
+
+		// Test 1: List all parts
+		listResult, err := client.ListParts(ctx, &s3.ListPartsInput{
+			Bucket:   aws.String(bucketName),
+			Key:      aws.String(key),
+			UploadId: uploadID,
+		})
+		if err != nil {
+			t.Fatalf("ListParts failed: %v", err)
+		}
+
+		if *listResult.Bucket != bucketName {
+			t.Errorf("Expected bucket %s, got %s", bucketName, *listResult.Bucket)
+		}
+		if *listResult.Key != key {
+			t.Errorf("Expected key %s, got %s", key, *listResult.Key)
+		}
+		if *listResult.UploadId != *uploadID {
+			t.Errorf("Expected uploadId %s, got %s", *uploadID, *listResult.UploadId)
+		}
+		if *listResult.IsTruncated {
+			t.Error("Expected IsTruncated to be false")
+		}
+		if len(listResult.Parts) != 5 {
+			t.Errorf("Expected 5 parts, got %d", len(listResult.Parts))
+		}
+
+		// Verify parts are in order
+		for i, part := range listResult.Parts {
+			if *part.PartNumber != int32(i+1) {
+				t.Errorf("Expected part number %d, got %d", i+1, *part.PartNumber)
+			}
+			if *part.Size == 0 {
+				t.Errorf("Part %d has zero size", *part.PartNumber)
+			}
+			if part.ETag == nil || *part.ETag == "" {
+				t.Errorf("Part %d has empty ETag", *part.PartNumber)
+			}
+			if part.LastModified == nil {
+				t.Errorf("Part %d has nil LastModified", *part.PartNumber)
+			}
+		}
+
+		// Test 2: List with MaxParts limit
+		listResult, err = client.ListParts(ctx, &s3.ListPartsInput{
+			Bucket:   aws.String(bucketName),
+			Key:      aws.String(key),
+			UploadId: uploadID,
+			MaxParts: aws.Int32(3),
+		})
+		if err != nil {
+			t.Fatalf("ListParts with MaxParts failed: %v", err)
+		}
+
+		if !*listResult.IsTruncated {
+			t.Error("Expected IsTruncated to be true when MaxParts < total parts")
+		}
+		if len(listResult.Parts) != 3 {
+			t.Errorf("Expected 3 parts, got %d", len(listResult.Parts))
+		}
+		if listResult.NextPartNumberMarker == nil || *listResult.NextPartNumberMarker != "3" {
+			t.Errorf("Expected NextPartNumberMarker to be 3, got %v", listResult.NextPartNumberMarker)
+		}
+
+		// Test 3: List with PartNumberMarker
+		listResult, err = client.ListParts(ctx, &s3.ListPartsInput{
+			Bucket:           aws.String(bucketName),
+			Key:              aws.String(key),
+			UploadId:         uploadID,
+			PartNumberMarker: aws.String("2"),
+		})
+		if err != nil {
+			t.Fatalf("ListParts with PartNumberMarker failed: %v", err)
+		}
+
+		if *listResult.IsTruncated {
+			t.Error("Expected IsTruncated to be false")
+		}
+		if len(listResult.Parts) != 3 {
+			t.Errorf("Expected 3 parts (3, 4, 5), got %d", len(listResult.Parts))
+		}
+		if len(listResult.Parts) > 0 && *listResult.Parts[0].PartNumber != 3 {
+			t.Errorf("Expected first part to be 3, got %d", *listResult.Parts[0].PartNumber)
+		}
+
+		// Test 4: List with both PartNumberMarker and MaxParts
+		listResult, err = client.ListParts(ctx, &s3.ListPartsInput{
+			Bucket:           aws.String(bucketName),
+			Key:              aws.String(key),
+			UploadId:         uploadID,
+			PartNumberMarker: aws.String("1"),
+			MaxParts:         aws.Int32(2),
+		})
+		if err != nil {
+			t.Fatalf("ListParts with PartNumberMarker and MaxParts failed: %v", err)
+		}
+
+		if !*listResult.IsTruncated {
+			t.Error("Expected IsTruncated to be true")
+		}
+		if len(listResult.Parts) != 2 {
+			t.Errorf("Expected 2 parts, got %d", len(listResult.Parts))
+		}
+		if len(listResult.Parts) > 0 && *listResult.Parts[0].PartNumber != 2 {
+			t.Errorf("Expected first part to be 2, got %d", *listResult.Parts[0].PartNumber)
+		}
+
+		// Complete multipart upload
+		_, err = client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+			Bucket:          aws.String(bucketName),
+			Key:             aws.String(key),
+			UploadId:        uploadID,
+			MultipartUpload: &s3types.CompletedMultipartUpload{Parts: uploadedParts},
+		})
+		if err != nil {
+			t.Fatalf("CompleteMultipartUpload failed: %v", err)
+		}
+
+		// Clean up
+		_, err = client.DeleteObject(ctx, &s3.DeleteObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(key),
+		})
+		if err != nil {
+			t.Fatalf("DeleteObject failed: %v", err)
+		}
+	})
+
+	t.Run("ListParts with non-existent upload", func(t *testing.T) {
+		_, err := client.ListParts(ctx, &s3.ListPartsInput{
+			Bucket:   aws.String(bucketName),
+			Key:      aws.String("test.txt"),
+			UploadId: aws.String("invalid-upload-id"),
+		})
+		if err == nil {
+			t.Error("Expected error for non-existent upload ID")
+		}
+		// Check for NoSuchUpload error
+		var nfe *s3types.NoSuchUpload
+		if !errors.As(err, &nfe) {
+			t.Logf("Expected NoSuchUpload error, got: %v", err)
+		}
+	})
+
+	t.Run("ListParts with no parts uploaded", func(t *testing.T) {
+		key := "empty-multipart.txt"
+
+		// Initiate multipart upload
+		createResult, err := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(key),
+		})
+		if err != nil {
+			t.Fatalf("CreateMultipartUpload failed: %v", err)
+		}
+
+		uploadID := createResult.UploadId
+
+		// List parts (should be empty)
+		listResult, err := client.ListParts(ctx, &s3.ListPartsInput{
+			Bucket:   aws.String(bucketName),
+			Key:      aws.String(key),
+			UploadId: uploadID,
+		})
+		if err != nil {
+			t.Fatalf("ListParts failed: %v", err)
+		}
+
+		if *listResult.IsTruncated {
+			t.Error("Expected IsTruncated to be false for empty upload")
+		}
+		if len(listResult.Parts) != 0 {
+			t.Errorf("Expected 0 parts, got %d", len(listResult.Parts))
+		}
+
+		// Abort multipart upload
+		_, err = client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
+			Bucket:   aws.String(bucketName),
+			Key:      aws.String(key),
+			UploadId: uploadID,
+		})
+		if err != nil {
+			t.Fatalf("AbortMultipartUpload failed: %v", err)
+		}
+	})
+
+	// Cleanup bucket
+	_, err = client.DeleteBucket(ctx, &s3.DeleteBucketInput{
+		Bucket: aws.String(bucketName),
+	})
+	if err != nil {
+		t.Fatalf("DeleteBucket failed: %v", err)
+	}
 }

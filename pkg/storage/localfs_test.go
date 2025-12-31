@@ -789,3 +789,139 @@ func TestUploadPartNonexistentBucket(t *testing.T) {
 		t.Errorf("Expected ErrBucketNotFound, got %v", err)
 	}
 }
+
+func TestListParts(t *testing.T) {
+	fs, _ := NewLocalFS(t.TempDir())
+
+	// Create bucket
+	err := fs.CreateBucket("test-bucket")
+	if err != nil {
+		t.Fatalf("Failed to create bucket: %v", err)
+	}
+
+	// Initiate multipart upload
+	uploadID, err := fs.InitiateMultipartUpload("test-bucket", "test.txt", ObjectMetadata{
+		ContentType: "text/plain",
+	})
+	if err != nil {
+		t.Fatalf("Failed to initiate multipart upload: %v", err)
+	}
+
+	// Upload multiple parts
+	for i := 1; i <= 5; i++ {
+		data := bytes.NewReader([]byte("part " + string(rune('0'+i)) + " content"))
+		_, err := fs.UploadPart("test-bucket", "test.txt", uploadID, i, data)
+		if err != nil {
+			t.Fatalf("Failed to upload part %d: %v", i, err)
+		}
+	}
+
+	// Test 1: List all parts
+	parts, isTruncated, err := fs.ListParts("test-bucket", "test.txt", uploadID, 0, 1000)
+	if err != nil {
+		t.Fatalf("Failed to list parts: %v", err)
+	}
+	if isTruncated {
+		t.Error("Expected isTruncated to be false")
+	}
+	if len(parts) != 5 {
+		t.Errorf("Expected 5 parts, got %d", len(parts))
+	}
+
+	// Verify parts are in order
+	for i, part := range parts {
+		if part.PartNumber != i+1 {
+			t.Errorf("Expected part number %d, got %d", i+1, part.PartNumber)
+		}
+		if part.Size == 0 {
+			t.Errorf("Part %d has zero size", part.PartNumber)
+		}
+		if part.ETag == "" {
+			t.Errorf("Part %d has empty ETag", part.PartNumber)
+		}
+	}
+
+	// Test 2: List with max-parts limit
+	parts, isTruncated, err = fs.ListParts("test-bucket", "test.txt", uploadID, 0, 3)
+	if err != nil {
+		t.Fatalf("Failed to list parts with limit: %v", err)
+	}
+	if !isTruncated {
+		t.Error("Expected isTruncated to be true")
+	}
+	if len(parts) != 3 {
+		t.Errorf("Expected 3 parts, got %d", len(parts))
+	}
+
+	// Test 3: List with part-number-marker
+	parts, isTruncated, err = fs.ListParts("test-bucket", "test.txt", uploadID, 2, 1000)
+	if err != nil {
+		t.Fatalf("Failed to list parts with marker: %v", err)
+	}
+	if isTruncated {
+		t.Error("Expected isTruncated to be false")
+	}
+	if len(parts) != 3 {
+		t.Errorf("Expected 3 parts (3, 4, 5), got %d", len(parts))
+	}
+	if len(parts) > 0 && parts[0].PartNumber != 3 {
+		t.Errorf("Expected first part to be 3, got %d", parts[0].PartNumber)
+	}
+
+	// Test 4: List with both marker and limit
+	parts, isTruncated, err = fs.ListParts("test-bucket", "test.txt", uploadID, 1, 2)
+	if err != nil {
+		t.Fatalf("Failed to list parts with marker and limit: %v", err)
+	}
+	if !isTruncated {
+		t.Error("Expected isTruncated to be true")
+	}
+	if len(parts) != 2 {
+		t.Errorf("Expected 2 parts, got %d", len(parts))
+	}
+	if len(parts) > 0 && parts[0].PartNumber != 2 {
+		t.Errorf("Expected first part to be 2, got %d", parts[0].PartNumber)
+	}
+
+	// Test 5: Non-existent upload ID
+	_, _, err = fs.ListParts("test-bucket", "test.txt", "invalid-upload-id", 0, 1000)
+	if err != storageerrors.ErrNoSuchUpload {
+		t.Errorf("Expected ErrNoSuchUpload, got %v", err)
+	}
+
+	// Test 6: Non-existent bucket
+	_, _, err = fs.ListParts("non-existent-bucket", "test.txt", uploadID, 0, 1000)
+	if err != storageerrors.ErrBucketNotFound {
+		t.Errorf("Expected ErrBucketNotFound, got %v", err)
+	}
+
+	// Test 7: List parts before any parts are uploaded
+	uploadID2, err := fs.InitiateMultipartUpload("test-bucket", "test2.txt", ObjectMetadata{
+		ContentType: "text/plain",
+	})
+	if err != nil {
+		t.Fatalf("Failed to initiate second multipart upload: %v", err)
+	}
+
+	parts, isTruncated, err = fs.ListParts("test-bucket", "test2.txt", uploadID2, 0, 1000)
+	if err != nil {
+		t.Fatalf("Failed to list parts for empty upload: %v", err)
+	}
+	if isTruncated {
+		t.Error("Expected isTruncated to be false for empty upload")
+	}
+	if len(parts) != 0 {
+		t.Errorf("Expected 0 parts for empty upload, got %d", len(parts))
+	}
+
+	// Clean up
+	err = fs.AbortMultipartUpload("test-bucket", "test.txt", uploadID)
+	if err != nil {
+		t.Fatalf("Failed to abort first multipart upload: %v", err)
+	}
+
+	err = fs.AbortMultipartUpload("test-bucket", "test2.txt", uploadID2)
+	if err != nil {
+		t.Fatalf("Failed to abort second multipart upload: %v", err)
+	}
+}
