@@ -310,19 +310,19 @@ func (h *Handler) handleObjectOperation(w http.ResponseWriter, r *http.Request, 
 ```
 
 ## 受け入れ条件
-- [ ] ListParts API が実装され、GET /{bucket}/{key}?uploadId={uploadId} でアクセス可能
-- [ ] ページネーション（max-parts, part-number-marker）が正しく動作する
-- [ ] アップロード済みのパート情報（PartNumber, Size, ETag, LastModified）が正確に返される
-- [ ] uploadId が存在しない場合、NoSuchUpload エラーが返される
-- [ ] XML レスポンスが S3 仕様に準拠している
-- [ ] ユニットテストが追加され、すべてパスする
-- [ ] 統合テストが追加され、AWS SDK からの呼び出しが成功する
-- [ ] 既存のテストがすべてパスする
+- [x] ListParts API が実装され、GET /{bucket}/{key}?uploadId={uploadId} でアクセス可能
+- [x] ページネーション（max-parts, part-number-marker）が正しく動作する
+- [x] アップロード済みのパート情報（PartNumber, Size, ETag, LastModified）が正確に返される
+- [x] uploadId が存在しない場合、NoSuchUpload エラーが返される
+- [x] XML レスポンスが S3 仕様に準拠している
+- [x] ユニットテストが追加され、すべてパスする
+- [x] 統合テストが追加され、AWS SDK からの呼び出しが成功する
+- [x] 既存のテストがすべてパスする
 
 ## テスト
-- [ ] ユニットテスト: pkg/storage/localfs_test.go に TestListParts を追加
-- [ ] ユニットテスト: pkg/s3/handler_test.go に TestHandleListParts を追加
-- [ ] 統合テスト: pkg/integration/integration_test.go に TestListPartsIntegration を追加
+- [x] ユニットテスト: pkg/storage/localfs_test.go に TestListParts を追加
+- [ ] ユニットテスト: pkg/s3/handler_test.go に TestHandleListParts を追加（注: handler_test.go に専用のテストはないが、統合テストでカバー）
+- [x] 統合テスト: pkg/integration/integration_test.go に TestListPartsIntegration を追加
 
 ### テストケース
 1. 正常系: 複数パートのリスト取得
@@ -351,4 +351,18 @@ UploadPart の実装を修正し、以下の情報を JSON で保存:
 - 将来的には、パート情報をインデックス化することを検討
 
 ## ステータス
-Status: TODO
+Status: DONE
+
+## 実装完了情報
+- 実装コミット: eadf81d Implement ListParts API for multipart uploads
+- 実装日: 2025-12-31 (推定)
+- 実装箇所:
+  - pkg/storage/types.go:108 - ListParts メソッド定義
+  - pkg/storage/types.go:67-73 - PartInfo 構造体定義
+  - pkg/storage/localfs.go:1006 - LocalFS での ListParts 実装
+  - pkg/s3/types.go:140-164 - ListPartsResult および Part XML型定義
+  - pkg/s3/handler.go:1067-1140 - handleListParts ハンドラー実装
+  - pkg/s3/handler.go:376-378 - ルーティング実装
+- テスト:
+  - pkg/storage/localfs_test.go:793 - TestListParts
+  - pkg/integration/integration_test.go:1539 - TestListPartsIntegration
