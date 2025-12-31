@@ -131,7 +131,7 @@ func TestPutObject(t *testing.T) {
 	testData := []byte("Hello, World!")
 	data := bytes.NewReader(testData)
 
-	err := fs.PutObject("test-bucket", "test-key", data, ObjectMetadata{
+	_, err := fs.PutObject("test-bucket", "test-key", data, ObjectMetadata{
 		ContentType: "text/plain",
 	})
 	if err != nil {
@@ -139,7 +139,7 @@ func TestPutObject(t *testing.T) {
 	}
 
 	// Verify object exists
-	metadata, err := fs.HeadObject("test-bucket", "test-key")
+	metadata, err := fs.HeadObject("test-bucket", "test-key", "")
 	if err != nil {
 		t.Fatalf("Failed to head object: %v", err)
 	}
@@ -170,7 +170,7 @@ func TestGetObject(t *testing.T) {
 	})
 
 	// Get object
-	reader, metadata, err := fs.GetObject("test-bucket", "test-key")
+	reader, metadata, err := fs.GetObject("test-bucket", "test-key", "")
 	if err != nil {
 		t.Fatalf("Failed to get object: %v", err)
 	}
@@ -195,7 +195,7 @@ func TestGetNonExistentObject(t *testing.T) {
 	fs, _ := NewLocalFS(t.TempDir())
 	fs.CreateBucket("test-bucket")
 
-	_, _, err := fs.GetObject("test-bucket", "non-existent")
+	_, _, err := fs.GetObject("test-bucket", "non-existent", "")
 	if err != storageerrors.ErrObjectNotFound {
 		t.Errorf("Expected ErrObjectNotFound, got %v", err)
 	}
@@ -212,13 +212,13 @@ func TestDeleteObject(t *testing.T) {
 	})
 
 	// Delete object
-	err := fs.DeleteObject("test-bucket", "test-key")
+	_, err := fs.DeleteObject("test-bucket", "test-key", "")
 	if err != nil {
 		t.Fatalf("Failed to delete object: %v", err)
 	}
 
 	// Verify object doesn't exist
-	_, err = fs.HeadObject("test-bucket", "test-key")
+	_, err = fs.HeadObject("test-bucket", "test-key", "")
 	if err != storageerrors.ErrObjectNotFound {
 		t.Errorf("Expected ErrObjectNotFound, got %v", err)
 	}
@@ -279,7 +279,7 @@ func TestMetadataPersistence(t *testing.T) {
 	fs2, _ := NewLocalFS(tempDir)
 
 	// Verify metadata persists
-	metadata, err := fs2.HeadObject("test-bucket", "test-key")
+	metadata, err := fs2.HeadObject("test-bucket", "test-key", "")
 	if err != nil {
 		t.Fatalf("Failed to head object after restart: %v", err)
 	}
@@ -301,7 +301,7 @@ func TestPutObjectToNonExistentBucket(t *testing.T) {
 	fs, _ := NewLocalFS(t.TempDir())
 
 	data := bytes.NewReader([]byte("data"))
-	err := fs.PutObject("non-existent", "test-key", data, ObjectMetadata{})
+	_, err := fs.PutObject("non-existent", "test-key", data, ObjectMetadata{})
 	if err != storageerrors.ErrBucketNotFound {
 		t.Errorf("Expected ErrBucketNotFound, got %v", err)
 	}
@@ -322,7 +322,7 @@ func TestValidation(t *testing.T) {
 	// Test invalid object keys
 	fs.CreateBucket("test-bucket")
 	data := bytes.NewReader([]byte("data"))
-	err := fs.PutObject("test-bucket", "", data, ObjectMetadata{})
+	_, err := fs.PutObject("test-bucket", "", data, ObjectMetadata{})
 	if err != storageerrors.ErrInvalidObjectKey {
 		t.Errorf("Expected ErrInvalidObjectKey, got %v", err)
 	}
@@ -335,7 +335,7 @@ func TestObjectWithSubdirectories(t *testing.T) {
 	// Put object with subdirectory path
 	testData := []byte("nested data")
 	data := bytes.NewReader(testData)
-	err := fs.PutObject("test-bucket", "a/b/c/file.txt", data, ObjectMetadata{
+	_, err := fs.PutObject("test-bucket", "a/b/c/file.txt", data, ObjectMetadata{
 		ContentType: "text/plain",
 	})
 	if err != nil {
@@ -343,7 +343,7 @@ func TestObjectWithSubdirectories(t *testing.T) {
 	}
 
 	// Verify object can be retrieved
-	reader, metadata, err := fs.GetObject("test-bucket", "a/b/c/file.txt")
+	reader, metadata, err := fs.GetObject("test-bucket", "a/b/c/file.txt", "")
 	if err != nil {
 		t.Fatalf("Failed to get nested object: %v", err)
 	}
@@ -489,17 +489,17 @@ func TestCompleteMultipartUpload(t *testing.T) {
 	}
 
 	expectedSize := int64(len(part1Data) + len(part2Data) + len(part3Data))
-	if resultMetadata.Size != expectedSize {
-		t.Errorf("Expected size %d, got %d", expectedSize, resultMetadata.Size)
+	if resultMetadata.Metadata.Size != expectedSize {
+		t.Errorf("Expected size %d, got %d", expectedSize, resultMetadata.Metadata.Size)
 	}
 
 	// ETag should be in multipart format (hash-partcount)
-	if !bytes.Contains([]byte(resultMetadata.ETag), []byte("-3")) {
-		t.Errorf("Expected multipart ETag with -3 suffix, got %s", resultMetadata.ETag)
+	if !bytes.Contains([]byte(resultMetadata.Metadata.ETag), []byte("-3")) {
+		t.Errorf("Expected multipart ETag with -3 suffix, got %s", resultMetadata.Metadata.ETag)
 	}
 
 	// Verify object exists
-	reader, _, err := fs.GetObject("test-bucket", "test-key")
+	reader, _, err := fs.GetObject("test-bucket", "test-key", "")
 	if err != nil {
 		t.Fatalf("Failed to get completed object: %v", err)
 	}
@@ -539,8 +539,8 @@ func TestCompleteMultipartUploadSinglePart(t *testing.T) {
 	}
 
 	// ETag should be in format hash-1
-	if !bytes.Contains([]byte(resultMetadata.ETag), []byte("-1")) {
-		t.Errorf("Expected multipart ETag with -1 suffix, got %s", resultMetadata.ETag)
+	if !bytes.Contains([]byte(resultMetadata.Metadata.ETag), []byte("-1")) {
+		t.Errorf("Expected multipart ETag with -1 suffix, got %s", resultMetadata.Metadata.ETag)
 	}
 }
 
@@ -715,7 +715,7 @@ func TestPutObjectNonexistentBucket(t *testing.T) {
 		ContentType: "text/plain",
 	}
 
-	err := fs.PutObject("nonexistent-bucket", "test.txt", data, metadata)
+	_, err := fs.PutObject("nonexistent-bucket", "test.txt", data, metadata)
 
 	if err != storageerrors.ErrBucketNotFound {
 		t.Errorf("Expected ErrBucketNotFound, got %v", err)
@@ -934,7 +934,7 @@ func TestGetObjectRange(t *testing.T) {
 	// Create test object
 	testData := []byte("0123456789abcdefghijklmnopqrstuvwxyz")
 	data := bytes.NewReader(testData)
-	err := fs.PutObject("test-bucket", "test-key", data, ObjectMetadata{
+	_, err := fs.PutObject("test-bucket", "test-key", data, ObjectMetadata{
 		ContentType: "text/plain",
 	})
 	if err != nil {
@@ -1017,7 +1017,7 @@ func TestGetObjectRange(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			reader, metadata, err := fs.GetObjectRange("test-bucket", "test-key", tt.rangeInfo)
+			reader, metadata, err := fs.GetObjectRange("test-bucket", "test-key", "", tt.rangeInfo)
 
 			if tt.wantErr != nil {
 				if err != tt.wantErr {
@@ -1051,7 +1051,7 @@ func TestGetObjectRangeNonExistent(t *testing.T) {
 	fs, _ := NewLocalFS(t.TempDir())
 	fs.CreateBucket("test-bucket")
 
-	_, _, err := fs.GetObjectRange("test-bucket", "non-existent", &RangeInfo{Start: 0, End: 10})
+	_, _, err := fs.GetObjectRange("test-bucket", "non-existent", "", &RangeInfo{Start: 0, End: 10})
 	if err != storageerrors.ErrObjectNotFound {
 		t.Errorf("Expected ErrObjectNotFound, got %v", err)
 	}
@@ -1073,7 +1073,7 @@ func TestCopyObject(t *testing.T) {
 			"key2": "value2",
 		},
 	}
-	err := fs.PutObject("src-bucket", "source.txt", strings.NewReader(srcData), srcMetadata)
+	_, err := fs.PutObject("src-bucket", "source.txt", strings.NewReader(srcData), srcMetadata)
 	if err != nil {
 		t.Fatalf("Failed to put source object: %v", err)
 	}
@@ -1166,14 +1166,14 @@ func TestCopyObject(t *testing.T) {
 			}
 
 			// Verify destination object exists
-			destMetadata, err := fs.HeadObject(tt.destBucket, tt.destKey)
+			destMetadata, err := fs.HeadObject(tt.destBucket, tt.destKey, "")
 			if err != nil {
 				t.Errorf("HeadObject() failed for destination: %v", err)
 				return
 			}
 
 			// Verify data was copied correctly
-			reader, _, err := fs.GetObject(tt.destBucket, tt.destKey)
+			reader, _, err := fs.GetObject(tt.destBucket, tt.destKey, "")
 			if err != nil {
 				t.Errorf("GetObject() failed: %v", err)
 				return

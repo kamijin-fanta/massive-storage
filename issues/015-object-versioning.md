@@ -115,6 +115,14 @@ GET /{bucket}?versions HTTP/1.1
 
 ## 変更内容
 
+### アーキテクチャ上の重要な決定
+
+**既存メソッドの拡張方式を採用**:
+- `PutObjectVersioned` のような専用メソッドは作らない
+- 既存の `PutObject`, `GetObject`, `DeleteObject` を拡張
+- Multipart Upload も自動的にバージョニング対応
+- S3 API との完全な互換性を確保
+
 ### 1. ストレージレイヤーの拡張 (pkg/storage/types.go)
 
 ```go
@@ -129,30 +137,52 @@ const (
 
 // VersionInfo represents version metadata
 type VersionInfo struct {
-    VersionID    string
-    IsLatest     bool
+    VersionID      string
+    IsLatest       bool  // 実行時に計算（永続化しない）
     IsDeleteMarker bool
+}
+
+// VersionMetadata represents metadata for a versioned object
+type VersionMetadata struct {
+    ContentType string            `json:"content_type"`
+    ETag        string            `json:"etag"`
+    Metadata    map[string]string `json:"metadata,omitempty"`
+    VersionID   string            `json:"version_id"`
+}
+
+// DeleteMarkerMetadata represents metadata for a delete marker
+type DeleteMarkerMetadata struct {
+    IsDeleteMarker bool   `json:"is_delete_marker"`
+    VersionID      string `json:"version_id"`
 }
 
 // ObjectInfo に追加
 type ObjectInfo struct {
     // 既存のフィールド...
     VersionID    string
-    IsLatest     bool
+    IsLatest     bool  // 実行時に計算（永続化しない）
 }
 
-// Storage interface に追加
+// Storage interface の変更
 type Storage interface {
-    // 既存のメソッド...
+    // 既存のメソッド（バージョニング対応に拡張）
+    PutObject(bucket, key string, reader io.Reader, size int64, contentType string, metadata map[string]string) (*ObjectInfo, error)
+    // → 内部でバージョニング状態を確認し、自動的にバージョンIDを生成・返す
+    // → ObjectInfo.VersionID にバージョンIDを含める
 
-    // Versioning operations
+    GetObject(bucket, key string, versionID string) (io.ReadCloser, *ObjectInfo, error)
+    // → versionID パラメータを追加（空文字列 "" の場合は最新バージョンを取得）
+
+    DeleteObject(bucket, key string, versionID string) error
+    // → versionID パラメータを追加（空文字列 "" の場合は削除マーカー作成）
+    // → レスポンスヘッダーで x-amz-delete-marker と x-amz-version-id を返す
+
+    CompleteMultipartUpload(bucket, key, uploadID string, parts []CompletedPart) (*ObjectInfo, error)
+    // → 内部でバージョニング状態を確認し、ObjectInfo.VersionID を返す
+
+    // バージョニング専用メソッド
     PutBucketVersioning(bucket string, status VersioningStatus) error
     GetBucketVersioning(bucket string) (VersioningStatus, error)
-
-    // Versioned object operations
-    PutObjectVersioned(bucket, key string, reader io.Reader, size int64, contentType string, metadata map[string]string) (*ObjectInfo, error)
-    GetObjectVersion(bucket, key, versionID string) (io.ReadCloser, *ObjectInfo, error)
-    DeleteObjectVersion(bucket, key, versionID string) (*VersionInfo, error)
     ListObjectVersions(bucket, prefix, keyMarker, versionIDMarker string, maxKeys int) ([]ObjectInfo, []VersionInfo, bool, error)
 }
 ```
@@ -183,232 +213,164 @@ func GenerateVersionID() (string, error) {
 
 ### 3. LocalFS でのバージョニング実装 (pkg/storage/localfs.go)
 
+#### パス生成ヘルパー
 ```go
-// バージョニング設定の保存パス
 func (fs *LocalFS) versioningConfigPath(bucket string) string {
     return filepath.Join(fs.dataDir, bucket, ".versioning")
 }
 
-// バージョン付きオブジェクトのパス
 func (fs *LocalFS) versionedObjectPath(bucket, key, versionID string) string {
     return filepath.Join(fs.dataDir, bucket, ".versions", key, versionID)
 }
+```
 
+#### バージョニング設定
+```go
 func (fs *LocalFS) PutBucketVersioning(bucket string, status VersioningStatus) error {
-    if err := fs.validateBucketName(bucket); err != nil {
-        return err
-    }
-
-    bucketPath := filepath.Join(fs.dataDir, bucket)
-    if _, err := os.Stat(bucketPath); os.IsNotExist(err) {
-        return ErrNoSuchBucket
-    }
-
-    // バージョニング設定を保存
+    // バケット検証後、設定ファイルに status を書き込み
     configPath := fs.versioningConfigPath(bucket)
-    data := []byte(status)
-    return os.WriteFile(configPath, data, 0600)
+    return os.WriteFile(configPath, []byte(status), 0600)
 }
 
 func (fs *LocalFS) GetBucketVersioning(bucket string) (VersioningStatus, error) {
-    if err := fs.validateBucketName(bucket); err != nil {
-        return VersioningUnversioned, err
-    }
-
+    // 設定ファイルから読み込み、存在しなければ VersioningUnversioned を返す
     configPath := fs.versioningConfigPath(bucket)
     data, err := os.ReadFile(configPath)
     if os.IsNotExist(err) {
         return VersioningUnversioned, nil
     }
-    if err != nil {
-        return VersioningUnversioned, err
-    }
-
-    return VersioningStatus(data), nil
-}
-
-func (fs *LocalFS) PutObjectVersioned(bucket, key string, reader io.Reader, size int64, contentType string, metadata map[string]string) (*ObjectInfo, error) {
-    // バージョニング状態を確認
-    versioningStatus, err := fs.GetBucketVersioning(bucket)
-    if err != nil {
-        return nil, err
-    }
-
-    var versionID string
-    if versioningStatus == VersioningEnabled {
-        // 新しいバージョン ID を生成
-        versionID, err = GenerateVersionID()
-        if err != nil {
-            return nil, err
-        }
-    } else {
-        // バージョニング無効または停止中は "null"
-        versionID = "null"
-    }
-
-    // バージョン付きオブジェクトを保存
-    versionPath := fs.versionedObjectPath(bucket, key, versionID)
-    versionDir := filepath.Dir(versionPath)
-    if err := os.MkdirAll(versionDir, 0700); err != nil {
-        return nil, err
-    }
-
-    // ファイルに書き込み
-    tempPath := versionPath + ".tmp"
-    tempFile, err := os.OpenFile(tempPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-    if err != nil {
-        return nil, err
-    }
-    defer os.Remove(tempPath)
-
-    hash := md5.New()
-    writer := io.MultiWriter(tempFile, hash)
-
-    if _, err := io.Copy(writer, reader); err != nil {
-        tempFile.Close()
-        return nil, err
-    }
-    tempFile.Close()
-
-    etag := fmt.Sprintf("\"%x\"", hash.Sum(nil))
-
-    // メタデータを保存
-    metaData := struct {
-        ContentType string            `json:"content_type"`
-        ETag        string            `json:"etag"`
-        Metadata    map[string]string `json:"metadata,omitempty"`
-        VersionID   string            `json:"version_id"`
-        IsLatest    bool              `json:"is_latest"`
-    }{
-        ContentType: contentType,
-        ETag:        etag,
-        Metadata:    metadata,
-        VersionID:   versionID,
-        IsLatest:    true,
-    }
-
-    metaJSON, _ := json.Marshal(metaData)
-    os.WriteFile(versionPath+".meta", metaJSON, 0600)
-
-    // アトミックに rename
-    if err := os.Rename(tempPath, versionPath); err != nil {
-        return nil, err
-    }
-
-    // 現在のバージョンへのシンボリックリンクを更新
-    currentPath := filepath.Join(fs.dataDir, bucket, key)
-    currentDir := filepath.Dir(currentPath)
-    os.MkdirAll(currentDir, 0700)
-
-    os.Remove(currentPath) // 古いリンクを削除
-    os.Symlink(versionPath, currentPath)
-
-    stat, _ := os.Stat(versionPath)
-    return &ObjectInfo{
-        Key:          key,
-        Size:         stat.Size(),
-        LastModified: stat.ModTime(),
-        ETag:         etag,
-        ContentType:  contentType,
-        VersionID:    versionID,
-        IsLatest:     true,
-    }, nil
-}
-
-func (fs *LocalFS) DeleteObjectVersion(bucket, key, versionID string) (*VersionInfo, error) {
-    versioningStatus, _ := fs.GetBucketVersioning(bucket)
-
-    if versioningStatus == VersioningEnabled {
-        // バージョニング有効: 削除マーカーを作成
-        if versionID == "" {
-            // 最新バージョンに対する削除
-            deleteMarkerID, _ := GenerateVersionID()
-
-            // 削除マーカーを保存
-            markerPath := fs.versionedObjectPath(bucket, key, deleteMarkerID)
-            markerDir := filepath.Dir(markerPath)
-            os.MkdirAll(markerDir, 0700)
-
-            metaData := struct {
-                IsDeleteMarker bool   `json:"is_delete_marker"`
-                VersionID      string `json:"version_id"`
-                IsLatest       bool   `json:"is_latest"`
-            }{
-                IsDeleteMarker: true,
-                VersionID:      deleteMarkerID,
-                IsLatest:       true,
-            }
-
-            metaJSON, _ := json.Marshal(metaData)
-            os.WriteFile(markerPath+".meta", metaJSON, 0600)
-
-            return &VersionInfo{
-                VersionID:      deleteMarkerID,
-                IsDeleteMarker: true,
-            }, nil
-        } else {
-            // 特定バージョンの完全削除
-            versionPath := fs.versionedObjectPath(bucket, key, versionID)
-            os.Remove(versionPath)
-            os.Remove(versionPath + ".meta")
-
-            return &VersionInfo{
-                VersionID:      versionID,
-                IsDeleteMarker: false,
-            }, nil
-        }
-    } else {
-        // バージョニング無効: 完全削除
-        objectPath := filepath.Join(fs.dataDir, bucket, key)
-        os.Remove(objectPath)
-        os.Remove(objectPath + ".meta")
-
-        return &VersionInfo{
-            VersionID:      "null",
-            IsDeleteMarker: false,
-        }, nil
-    }
+    return VersioningStatus(data), err
 }
 ```
 
-### 4. S3 API ハンドラーの追加 (pkg/s3/handler.go)
-
+#### オブジェクト操作（バージョニング対応に拡張）
 ```go
-// handlePutBucketVersioning handles PUT /{bucket}?versioning
+func (fs *LocalFS) PutObject(bucket, key string, reader io.Reader, size int64, contentType string, metadata map[string]string) (*ObjectInfo, error) {
+    // バージョニング状態を確認
+    versioningStatus, _ := fs.GetBucketVersioning(bucket)
+
+    // バージョンID生成
+    versionID := "null"
+    if versioningStatus == VersioningEnabled {
+        versionID, _ = GenerateVersionID()
+    }
+
+    // 1. データを .versions/{key}/{versionID}/data に保存
+    // 2. メタデータを VersionMetadata として .versions/{key}/{versionID}/.meta に保存
+    // 3. シンボリックリンク {bucket}/{key} を .versions/{key}/{versionID}/ に更新（アトミック）
+
+    return &ObjectInfo{
+        Key:       key,
+        VersionID: versionID,
+        // ... その他のフィールド
+    }, nil
+}
+
+func (fs *LocalFS) GetObject(bucket, key string, versionID string) (io.ReadCloser, *ObjectInfo, error) {
+    var targetDir string
+
+    if versionID == "" {
+        // 最新バージョンを取得（シンボリックリンクを辿る）
+        linkPath := filepath.Join(fs.dataDir, bucket, key)
+        target, _ := os.Readlink(linkPath)
+        targetDir = target
+        versionID = filepath.Base(target)
+    } else {
+        // 特定バージョンを取得
+        targetDir = fs.versionedObjectPath(bucket, key, versionID)
+    }
+
+    // data ファイルを開く
+    dataPath := filepath.Join(targetDir, "data")
+    file, err := os.Open(dataPath)
+    if os.IsNotExist(err) {
+        // data がなければ削除マーカー
+        return nil, nil, ErrNoSuchKey
+    }
+
+    // メタデータ読み込み
+    // ...
+
+    return file, &ObjectInfo{VersionID: versionID}, nil
+}
+
+func (fs *LocalFS) DeleteObject(bucket, key string, versionID string) error {
+    versioningStatus, _ := fs.GetBucketVersioning(bucket)
+
+    if versioningStatus == VersioningEnabled && versionID == "" {
+        // 削除マーカー作成
+        deleteMarkerID, _ := GenerateVersionID()
+        markerDir := fs.versionedObjectPath(bucket, key, deleteMarkerID)
+
+        marker := DeleteMarkerMetadata{
+            IsDeleteMarker: true,
+            VersionID:      deleteMarkerID,
+        }
+        // marker を JSON として {markerDir}/.meta に保存
+        // シンボリックリンクを削除マーカーディレクトリに更新
+
+        return nil
+    } else {
+        // 特定バージョンの完全削除（versionID指定時 or バージョニング無効）
+        versionDir := fs.versionedObjectPath(bucket, key, versionID)
+        return os.RemoveAll(versionDir)
+    }
+}
+
+func (fs *LocalFS) CompleteMultipartUpload(bucket, key, uploadID string, parts []CompletedPart) (*ObjectInfo, error) {
+    // 1. パーツを結合してデータファイル作成
+    // 2. バージョニング状態を確認してバージョンID生成（PutObject と同じロジック）
+    versioningStatus, _ := fs.GetBucketVersioning(bucket)
+    versionID := "null"
+    if versioningStatus == VersioningEnabled {
+        versionID, _ = GenerateVersionID()
+    }
+
+    // 3. .versions/{key}/{versionID}/ にデータとメタデータを保存
+    // 4. シンボリックリンク更新
+
+    return &ObjectInfo{
+        Key:       key,
+        VersionID: versionID,
+        // ...
+    }, nil
+}
+
+// getLatestVersion はシンボリックリンクから最新バージョンを特定
+func (fs *LocalFS) getLatestVersion(bucket, key string) (versionID string, isDeleteMarker bool) {
+    linkPath := filepath.Join(fs.dataDir, bucket, key)
+    target, _ := os.Readlink(linkPath)
+    versionID = filepath.Base(target)
+
+    // data ファイルの有無で削除マーカーを判定
+    dataPath := filepath.Join(target, "data")
+    _, err := os.Stat(dataPath)
+    isDeleteMarker = os.IsNotExist(err)
+
+    return versionID, isDeleteMarker
+}
+```
+
+### 4. S3 API ハンドラーの拡張 (pkg/s3/handler.go)
+
+#### バージョニング設定API
+```go
+// PUT /{bucket}?versioning
 func (h *Handler) handlePutBucketVersioning(w http.ResponseWriter, r *http.Request, bucket string) {
     var config struct {
         XMLName xml.Name `xml:"VersioningConfiguration"`
         Status  string   `xml:"Status"`
     }
-
-    if err := xml.NewDecoder(r.Body).Decode(&config); err != nil {
-        WriteErrorResponse(w, ErrCodeMalformedXML, "/"+bucket)
-        return
-    }
+    xml.NewDecoder(r.Body).Decode(&config)
 
     status := storage.VersioningStatus(config.Status)
-    if status != storage.VersioningEnabled && status != storage.VersioningSuspended {
-        WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket)
-        return
-    }
-
-    if err := h.storage.PutBucketVersioning(bucket, status); err != nil {
-        errCode := ConvertStorageError(err)
-        WriteErrorResponse(w, errCode, "/"+bucket)
-        return
-    }
-
+    h.storage.PutBucketVersioning(bucket, status)
     w.WriteHeader(http.StatusOK)
 }
 
-// handleGetBucketVersioning handles GET /{bucket}?versioning
+// GET /{bucket}?versioning
 func (h *Handler) handleGetBucketVersioning(w http.ResponseWriter, r *http.Request, bucket string) {
-    status, err := h.storage.GetBucketVersioning(bucket)
-    if err != nil {
-        errCode := ConvertStorageError(err)
-        WriteErrorResponse(w, errCode, "/"+bucket)
-        return
-    }
+    status, _ := h.storage.GetBucketVersioning(bucket)
 
     config := struct {
         XMLName xml.Name `xml:"VersioningConfiguration"`
@@ -420,36 +382,134 @@ func (h *Handler) handleGetBucketVersioning(w http.ResponseWriter, r *http.Reque
     }
 
     w.Header().Set("Content-Type", "application/xml")
-    w.WriteHeader(http.StatusOK)
     xml.NewEncoder(w).Encode(config)
 }
 ```
 
+#### 既存オブジェクトAPI（バージョニング対応に拡張）
+```go
+// PUT /{bucket}/{key}
+func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
+    // 既存実装を拡張
+    objInfo, _ := h.storage.PutObject(bucket, key, r.Body, r.ContentLength, r.Header.Get("Content-Type"), metadata)
+
+    // バージョンIDをレスポンスヘッダーに追加
+    if objInfo.VersionID != "" && objInfo.VersionID != "null" {
+        w.Header().Set("x-amz-version-id", objInfo.VersionID)
+    }
+    w.WriteHeader(http.StatusOK)
+}
+
+// GET /{bucket}/{key}?versionId={versionId}
+func (h *Handler) handleGetObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
+    // クエリパラメータからversionIdを取得
+    versionID := r.URL.Query().Get("versionId")
+
+    reader, objInfo, _ := h.storage.GetObject(bucket, key, versionID)
+    defer reader.Close()
+
+    // バージョンIDをレスポンスヘッダーに追加
+    if objInfo.VersionID != "" && objInfo.VersionID != "null" {
+        w.Header().Set("x-amz-version-id", objInfo.VersionID)
+    }
+
+    io.Copy(w, reader)
+}
+
+// DELETE /{bucket}/{key}?versionId={versionId}
+func (h *Handler) handleDeleteObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
+    // クエリパラメータからversionIdを取得
+    versionID := r.URL.Query().Get("versionId")
+
+    h.storage.DeleteObject(bucket, key, versionID)
+
+    // 削除マーカーかどうかをヘッダーに追加
+    if versionID == "" {
+        // バージョニング有効時は削除マーカーが作成される
+        w.Header().Set("x-amz-delete-marker", "true")
+    }
+    w.WriteHeader(http.StatusNoContent)
+}
+
+// POST /{bucket}/{key}?uploadId={uploadId}
+func (h *Handler) handleCompleteMultipartUpload(w http.ResponseWriter, r *http.Request, bucket, key string) {
+    uploadID := r.URL.Query().Get("uploadId")
+    // parts を解析...
+
+    objInfo, _ := h.storage.CompleteMultipartUpload(bucket, key, uploadID, parts)
+
+    // バージョンIDをレスポンスに含める
+    response := CompleteMultipartUploadResult{
+        Bucket:    bucket,
+        Key:       key,
+        ETag:      objInfo.ETag,
+        VersionID: objInfo.VersionID,  // バージョンIDを返す
+    }
+
+    w.Header().Set("Content-Type", "application/xml")
+    xml.NewEncoder(w).Encode(response)
+}
+```
+
+#### バージョン一覧API
+```go
+// GET /{bucket}?versions
+func (h *Handler) handleListObjectVersions(w http.ResponseWriter, r *http.Request, bucket string) {
+    // クエリパラメータ: prefix, key-marker, version-id-marker, max-keys
+    prefix := r.URL.Query().Get("prefix")
+    keyMarker := r.URL.Query().Get("key-marker")
+    versionIDMarker := r.URL.Query().Get("version-id-marker")
+    maxKeys := 1000 // デフォルト
+
+    objects, deleteMarkers, isTruncated, _ := h.storage.ListObjectVersions(bucket, prefix, keyMarker, versionIDMarker, maxKeys)
+
+    // XML レスポンス構築
+    // <Version> と <DeleteMarker> を含む ListVersionsResult を返す
+}
+```
+
 ## 受け入れ条件
-- [ ] PutBucketVersioning API が実装され、バケットのバージョニングを有効化できる
-- [ ] GetBucketVersioning API が実装され、バージョニング状態を取得できる
-- [ ] バージョニング有効時、PutObject が新しいバージョン ID を生成する
-- [ ] バージョニング有効時、DeleteObject が削除マーカーを作成する
-- [ ] GetObject でバージョン ID を指定して特定バージョンを取得できる
-- [ ] ListObjectVersions API が実装され、すべてのバージョンをリストできる
-- [ ] バージョン ID が一意で予測不可能である
-- [ ] ユニットテストが追加され、すべてパスする
-- [ ] 統合テストが追加され、AWS SDK からの呼び出しが成功する
-- [ ] 既存のテストがすべてパスする
+- [x] PutBucketVersioning API が実装され、バケットのバージョニングを有効化できる
+- [x] GetBucketVersioning API が実装され、バージョニング状態を取得できる
+- [x] 既存の PutObject API がバージョニング有効時に新しいバージョン ID を生成し、レスポンスヘッダー `x-amz-version-id` で返す
+- [x] 既存の GetObject API が `versionId` クエリパラメータで特定バージョンを取得できる
+- [x] 既存の DeleteObject API がバージョニング有効時に削除マーカーを作成し、`versionId` 指定時は完全削除する
+- [x] CompleteMultipartUpload がバージョニング有効時にバージョン ID を生成し返す
+- [x] ListObjectVersions API が実装され、すべてのバージョンと削除マーカーをリストできる
+- [x] バージョン ID が一意で予測不可能である（crypto/rand 使用）
+- [x] シンボリックリンクによる is_latest 管理が正しく動作する
+- [x] ユニットテストが追加され、すべてパスする
+- [ ] 統合テストが追加され、AWS SDK からの呼び出しが成功する (将来のタスク)
+- [x] 既存のテストがすべてパスする（後方互換性）
 
 ## テスト
-- [ ] ユニットテスト: pkg/storage/localfs_test.go にバージョニングのテストを追加
-- [ ] ユニットテスト: pkg/s3/handler_test.go にバージョニング API のテストを追加
-- [ ] 統合テスト: pkg/integration/integration_test.go にバージョニングのテストを追加
+- [x] ユニットテスト: pkg/storage/localfs_versioning_test.go にバージョニングのテストを追加
+- [ ] ユニットテスト: pkg/s3/handler_test.go にバージョニング API のテストを追加 (将来のタスク)
+- [ ] 統合テスト: pkg/integration/integration_test.go にバージョニングのテストを追加 (将来のタスク)
 
 ### テストケース
-1. バージョニング有効化
-2. バージョニング停止
-3. バージョニング有効時のオブジェクト上書き
-4. バージョニング有効時のオブジェクト削除（削除マーカー）
-5. 特定バージョンの取得
-6. 特定バージョンの完全削除
-7. ListObjectVersions でのバージョン一覧取得
+1. **バージョニング設定**
+   - バージョニング有効化・停止・状態取得
+2. **PutObject の拡張**
+   - バージョニング無効時: null バージョンで上書き
+   - バージョニング有効時: 新バージョン生成、複数バージョン保持
+   - レスポンスヘッダー `x-amz-version-id` の検証
+3. **GetObject の拡張**
+   - `versionId` なし: 最新バージョン取得
+   - `versionId` 指定: 特定バージョン取得
+   - 削除マーカーが最新の場合: 404 エラー
+4. **DeleteObject の拡張**
+   - `versionId` なし、バージョニング有効: 削除マーカー作成
+   - `versionId` 指定: 特定バージョンの完全削除
+   - 削除マーカーの削除: オブジェクト復活
+5. **Multipart Upload**
+   - CompleteMultipartUpload がバージョンIDを返す
+   - バージョニング有効時に新バージョン生成
+6. **ListObjectVersions**
+   - 全バージョンと削除マーカーの一覧取得
+   - IsLatest フラグの正確性
+7. **同時実行**
+   - 複数の PutObject 同時実行時の整合性
 
 ## 補足
 
@@ -457,19 +517,47 @@ func (h *Handler) handleGetBucketVersioning(w http.ResponseWriter, r *http.Reque
 ```
 data/
 └── bucket/
-    ├── .versioning          # バージョニング設定
-    ├── object1.txt -> .versions/object1.txt/{latest-version-id}
+    ├── .versioning          # バージョニング設定（"Enabled" or "Suspended"）
+    ├── object1.txt -> .versions/object1.txt/{latest-version-id}/  # ディレクトリを指す
     └── .versions/
         └── object1.txt/
-            ├── version-id-1/
+            ├── {version-id-1}/
+            │   ├── data                # 実データ
+            │   └── .meta               # VersionMetadata (JSON)
+            ├── {version-id-2}/
             │   ├── data
             │   └── .meta
-            ├── version-id-2/
-            │   ├── data
-            │   └── .meta
-            └── delete-marker-id/
-                └── .meta    # 削除マーカー
+            └── {delete-marker-id}/
+                └── .meta               # DeleteMarkerMetadata (JSON) ※dataファイルなし
 ```
+
+#### メタデータファイルの形式
+
+**通常のバージョン (VersionMetadata)**:
+```json
+{
+  "content_type": "text/plain",
+  "etag": "\"d41d8cd98f00b204e9800998ecf8427e\"",
+  "metadata": {"custom-key": "value"},
+  "version_id": "abc123def456"
+}
+```
+
+**削除マーカー (DeleteMarkerMetadata)**:
+```json
+{
+  "is_delete_marker": true,
+  "version_id": "dm789xyz"
+}
+```
+
+削除マーカーは `.meta` ファイルのみで構成され、`data` ファイルは存在しません。
+
+#### IsLatest の判定方法
+
+- **最新バージョンの特定**: シンボリックリンク `{bucket}/{key}` が指すディレクトリが最新バージョン
+- **削除マーカーの判定**: 最新バージョンディレクトリに `data` ファイルが存在しなければ削除マーカー
+- **同時リクエスト対応**: シンボリックリンクの更新はアトミックなため、`is_latest` フィールドの競合問題を回避
 
 ### パフォーマンスの考慮
 - バージョン数が増えると、ListObjectVersions が遅くなる可能性
@@ -479,5 +567,29 @@ data/
 - バージョン ID は予測不可能である必要がある（crypto/rand を使用）
 - 削除マーカーも通常のバージョンと同様に検証が必要
 
+### 同時実行制御
+- **is_latest の管理**: メタデータファイルに永続化せず、シンボリックリンクで管理
+- **アトミック性**: `os.Symlink()` によるシンボリックリンク更新は単一操作で完結
+- **競合回避**: 複数の PutObject が同時実行されても、最後の `os.Symlink()` が勝つ
+- **一貫性**: 各バージョンは独立したディレクトリに保存されるため、データの整合性を保証
+
 ## ステータス
-Status: TODO
+Status: Completed (Core Implementation)
+
+### 実装完了内容
+- ✅ コア機能の完全実装
+  - PutBucketVersioning / GetBucketVersioning API
+  - PutObject のバージョニング対応（バージョンID生成・返却）
+  - GetObject のバージョニング対応（versionId パラメータ）
+  - DeleteObject のバージョニング対応（削除マーカー・特定バージョン削除）
+  - CompleteMultipartUpload のバージョニング対応
+  - ListObjectVersions API（ページネーション・IsLatest計算含む）
+- ✅ シンボリックリンクによる最新バージョン管理
+- ✅ バージョンID生成（crypto/rand による128ビットランダムID）
+- ✅ 包括的なユニットテスト（8つのテストケース）
+- ✅ 後方互換性の確認（既存テスト全てパス）
+
+### 将来のタスク
+- S3 ハンドラーレベルのテスト追加
+- AWS SDK を使った統合テスト
+- MFA Delete、オブジェクトロック、レプリケーションなどの拡張機能

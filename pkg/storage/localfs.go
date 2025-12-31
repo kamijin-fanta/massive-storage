@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -319,57 +320,86 @@ func (fs *LocalFS) loadMetadata(bucket, key string) (*ObjectMetadata, error) {
 }
 
 // PutObject stores an object
-func (fs *LocalFS) PutObject(bucket, key string, data io.Reader, metadata ObjectMetadata) error {
+func (fs *LocalFS) PutObject(bucket, key string, data io.Reader, metadata ObjectMetadata) (*ObjectInfo, error) {
 	if err := validateBucketName(bucket); err != nil {
-		return err
+		return nil, err
 	}
 	if err := validateObjectKey(key); err != nil {
-		return err
+		return nil, err
 	}
 
 	// Check if bucket exists
 	exists, err := fs.BucketExists(bucket)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !exists {
-		return storageerrors.ErrBucketNotFound
+		return nil, storageerrors.ErrBucketNotFound
 	}
 
-	objectPath := fs.getObjectPath(bucket, key)
+	// Check versioning status
+	versioningStatus, err := fs.GetBucketVersioning(bucket)
+	if err != nil {
+		return nil, err
+	}
 
-	// Ensure parent directory exists with secure permissions
-	// Do not create bucket directory itself (already confirmed to exist)
-	// Only create subdirectories if the key contains directory structure
-	objectDir := filepath.Dir(objectPath)
-	bucketPath := fs.getBucketPath(bucket)
+	// Generate version ID
+	var versionID string
+	if versioningStatus == VersioningEnabled {
+		versionID, err = GenerateVersionID()
+		if err != nil {
+			return nil, fmt.Errorf("failed to generate version ID: %w", err)
+		}
+	} else {
+		versionID = "null"
+	}
 
-	if objectDir != bucketPath {
-		if err := os.MkdirAll(objectDir, 0700); err != nil {
-			return fmt.Errorf("failed to create object directory: %w", err)
+	// Determine storage path (versioned or not)
+	var versionDir string
+	if versioningStatus == VersioningEnabled || versioningStatus == VersioningSuspended {
+		// Store in .versions directory
+		versionDir = fs.versionedObjectPath(bucket, key, versionID)
+		if err := os.MkdirAll(versionDir, 0700); err != nil {
+			return nil, fmt.Errorf("failed to create version directory: %w", err)
+		}
+	}
+
+	var objectPath string
+	var tempDir string
+	if versionDir != "" {
+		objectPath = filepath.Join(versionDir, "data")
+		tempDir = versionDir
+	} else {
+		objectPath = fs.getObjectPath(bucket, key)
+		tempDir = filepath.Dir(objectPath)
+		bucketPath := fs.getBucketPath(bucket)
+		if tempDir != bucketPath {
+			if err := os.MkdirAll(tempDir, 0700); err != nil {
+				return nil, fmt.Errorf("failed to create object directory: %w", err)
+			}
 		}
 	}
 
 	// Create temporary file
-	tempFile, err := os.CreateTemp(filepath.Dir(objectPath), ".tmp-")
+	tempFile, err := os.CreateTemp(tempDir, ".tmp-")
 	if err != nil {
-		return fmt.Errorf("failed to create temp file: %w", err)
+		return nil, fmt.Errorf("failed to create temp file: %w", err)
 	}
 	tempPath := tempFile.Name()
 	defer os.Remove(tempPath) // Clean up temp file if something goes wrong
 
-	// Calculate checksums while writing (always calculate MD5 and CRC64NVME)
+	// Calculate checksums while writing
 	checksumCalc := checksum.NewCalculator("MD5", "CRC64NVME")
 	multiWriter := io.MultiWriter(tempFile, checksumCalc)
 
 	written, err := io.Copy(multiWriter, data)
 	if err != nil {
 		tempFile.Close()
-		return fmt.Errorf("failed to write object: %w", err)
+		return nil, fmt.Errorf("failed to write object: %w", err)
 	}
 
 	if err := tempFile.Close(); err != nil {
-		return fmt.Errorf("failed to close temp file: %w", err)
+		return nil, fmt.Errorf("failed to close temp file: %w", err)
 	}
 
 	// Update metadata
@@ -377,28 +407,62 @@ func (fs *LocalFS) PutObject(bucket, key string, data io.Reader, metadata Object
 	metadata.ETag = checksumCalc.MD5Hex()
 	metadata.LastModified = time.Now().UTC()
 
-	// Store additional checksums
 	if metadata.Checksums == nil {
 		metadata.Checksums = &Checksums{}
 	}
 	metadata.Checksums.MD5 = checksumCalc.MD5Hex()
 	metadata.Checksums.CRC64NVME = checksumCalc.CRC64NVMEBase64()
 
-	// Save metadata
-	if err := fs.saveMetadata(bucket, key, metadata); err != nil {
-		return err
+	// Save version metadata if versioning is enabled
+	if versionDir != "" {
+		vMeta := VersionMetadata{
+			ContentType: metadata.ContentType,
+			ETag:        metadata.ETag,
+			Metadata:    metadata.CustomMetadata,
+			VersionID:   versionID,
+			Size:        metadata.Size,
+		}
+		metaJSON, err := json.Marshal(vMeta)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal version metadata: %w", err)
+		}
+		metaPath := filepath.Join(versionDir, ".meta")
+		if err := os.WriteFile(metaPath, metaJSON, 0600); err != nil {
+			return nil, fmt.Errorf("failed to write version metadata: %w", err)
+		}
+	} else {
+		// Save regular metadata
+		if err := fs.saveMetadata(bucket, key, metadata); err != nil {
+			return nil, err
+		}
 	}
 
 	// Move temp file to final location
 	if err := os.Rename(tempPath, objectPath); err != nil {
-		return fmt.Errorf("failed to move object: %w", err)
+		return nil, fmt.Errorf("failed to move object: %w", err)
 	}
 
-	return nil
+	// Update symlink for versioned objects
+	if versionDir != "" {
+		linkPath := fs.getObjectPath(bucket, key)
+		// Remove old symlink if exists
+		os.Remove(linkPath)
+		// Create new symlink pointing to the version directory
+		if err := os.Symlink(versionDir, linkPath); err != nil {
+			return nil, fmt.Errorf("failed to create symlink: %w", err)
+		}
+	}
+
+	return &ObjectInfo{
+		Key:       key,
+		Metadata:  metadata,
+		VersionID: versionID,
+		IsLatest:  true,
+	}, nil
 }
 
-// GetObject retrieves an object
-func (fs *LocalFS) GetObject(bucket, key string) (io.ReadCloser, *ObjectMetadata, error) {
+// GetObject retrieves an object (version-aware)
+func (fs *LocalFS) GetObject(bucket, key string, versionID string) (io.ReadCloser, *ObjectMetadata, error) {
 	if err := validateBucketName(bucket); err != nil {
 		return nil, nil, err
 	}
@@ -415,19 +479,90 @@ func (fs *LocalFS) GetObject(bucket, key string) (io.ReadCloser, *ObjectMetadata
 		return nil, nil, storageerrors.ErrBucketNotFound
 	}
 
-	// Load metadata first
-	metadata, err := fs.loadMetadata(bucket, key)
+	// Check versioning status
+	versioningStatus, err := fs.GetBucketVersioning(bucket)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	objectPath := fs.getObjectPath(bucket, key)
-	file, err := os.Open(objectPath)
-	if os.IsNotExist(err) {
+	var targetDir string
+
+	// Determine which version to retrieve
+	if versioningStatus == VersioningUnversioned && versionID == "" {
+		// Non-versioned bucket - use regular path
+		objectPath := fs.getObjectPath(bucket, key)
+		metadata, err := fs.loadMetadata(bucket, key)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		file, err := os.Open(objectPath)
+		if os.IsNotExist(err) {
+			return nil, nil, storageerrors.ErrObjectNotFound
+		}
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to open object: %w", err)
+		}
+
+		return file, metadata, nil
+	}
+
+	// Versioned bucket
+	if versionID == "" {
+		// Get latest version via symlink
+		linkPath := fs.getObjectPath(bucket, key)
+		target, err := os.Readlink(linkPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil, nil, storageerrors.ErrObjectNotFound
+			}
+			return nil, nil, fmt.Errorf("failed to read symlink: %w", err)
+		}
+		targetDir = target
+	} else {
+		// Get specific version
+		targetDir = fs.versionedObjectPath(bucket, key, versionID)
+	}
+
+	// Check if this is a delete marker
+	dataPath := filepath.Join(targetDir, "data")
+	if _, err := os.Stat(dataPath); os.IsNotExist(err) {
+		// No data file means it's a delete marker
 		return nil, nil, storageerrors.ErrObjectNotFound
 	}
+
+	// Load version metadata
+	metaPath := filepath.Join(targetDir, ".meta")
+	metaData, err := os.ReadFile(metaPath)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to open object: %w", err)
+		return nil, nil, fmt.Errorf("failed to read version metadata: %w", err)
+	}
+
+	var vMeta VersionMetadata
+	if err := json.Unmarshal(metaData, &vMeta); err != nil {
+		return nil, nil, fmt.Errorf("failed to unmarshal version metadata: %w", err)
+	}
+
+	// Open data file
+	file, err := os.Open(dataPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to open object data: %w", err)
+	}
+
+	// Get file info for last modified time
+	fileInfo, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, nil, fmt.Errorf("failed to stat object: %w", err)
+	}
+
+	// Construct metadata
+	metadata := &ObjectMetadata{
+		ContentType:    vMeta.ContentType,
+		ETag:           vMeta.ETag,
+		Size:           vMeta.Size,
+		LastModified:   fileInfo.ModTime().UTC(),
+		CustomMetadata: vMeta.Metadata,
 	}
 
 	return file, metadata, nil
@@ -441,7 +576,7 @@ type rangeReadCloser struct {
 
 // GetObjectRange retrieves a partial object content
 // If rangeInfo is nil, returns the entire object (same as GetObject)
-func (fs *LocalFS) GetObjectRange(bucket, key string, rangeInfo *RangeInfo) (io.ReadCloser, *ObjectMetadata, error) {
+func (fs *LocalFS) GetObjectRange(bucket, key string, versionID string, rangeInfo *RangeInfo) (io.ReadCloser, *ObjectMetadata, error) {
 	if err := validateBucketName(bucket); err != nil {
 		return nil, nil, err
 	}
@@ -501,7 +636,7 @@ func (fs *LocalFS) GetObjectRange(bucket, key string, rangeInfo *RangeInfo) (io.
 }
 
 // HeadObject retrieves object metadata without the data
-func (fs *LocalFS) HeadObject(bucket, key string) (*ObjectMetadata, error) {
+func (fs *LocalFS) HeadObject(bucket, key string, versionID string) (*ObjectMetadata, error) {
 	if err := validateBucketName(bucket); err != nil {
 		return nil, err
 	}
@@ -522,31 +657,112 @@ func (fs *LocalFS) HeadObject(bucket, key string) (*ObjectMetadata, error) {
 }
 
 // DeleteObject deletes an object
-func (fs *LocalFS) DeleteObject(bucket, key string) error {
+func (fs *LocalFS) DeleteObject(bucket, key string, versionID string) (*VersionInfo, error) {
 	if err := validateBucketName(bucket); err != nil {
-		return err
+		return nil, err
 	}
 	if err := validateObjectKey(key); err != nil {
-		return err
+		return nil, err
 	}
 
+	// Check versioning status
+	versioningStatus, err := fs.GetBucketVersioning(bucket)
+	if err != nil {
+		return nil, err
+	}
+
+	if versioningStatus == VersioningEnabled && versionID == "" {
+		// Create delete marker
+		deleteMarkerID, err := GenerateVersionID()
+		if err != nil {
+			return nil, fmt.Errorf("failed to generate version ID: %w", err)
+		}
+
+		markerDir := fs.versionedObjectPath(bucket, key, deleteMarkerID)
+		if err := os.MkdirAll(markerDir, 0700); err != nil {
+			return nil, fmt.Errorf("failed to create delete marker directory: %w", err)
+		}
+
+		// Create delete marker metadata (no data file)
+		marker := DeleteMarkerMetadata{
+			IsDeleteMarker: true,
+			VersionID:      deleteMarkerID,
+		}
+
+		metaJSON, err := json.Marshal(marker)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal delete marker metadata: %w", err)
+		}
+
+		metaPath := filepath.Join(markerDir, ".meta")
+		if err := os.WriteFile(metaPath, metaJSON, 0600); err != nil {
+			return nil, fmt.Errorf("failed to write delete marker metadata: %w", err)
+		}
+
+		// Update symlink to point to delete marker
+		linkPath := fs.getObjectPath(bucket, key)
+		os.Remove(linkPath) // Remove old symlink
+		if err := os.Symlink(markerDir, linkPath); err != nil {
+			return nil, fmt.Errorf("failed to create symlink to delete marker: %w", err)
+		}
+
+		return &VersionInfo{
+			VersionID:      deleteMarkerID,
+			IsLatest:       true,
+			IsDeleteMarker: true,
+		}, nil
+	}
+
+	if versionID != "" {
+		// Permanently delete specific version
+		versionDir := fs.versionedObjectPath(bucket, key, versionID)
+
+		// Check if version exists
+		if _, err := os.Stat(versionDir); os.IsNotExist(err) {
+			// Version doesn't exist, but S3 treats this as success
+			return &VersionInfo{VersionID: versionID}, nil
+		}
+
+		// Remove the version directory
+		if err := os.RemoveAll(versionDir); err != nil {
+			return nil, fmt.Errorf("failed to delete version: %w", err)
+		}
+
+		// If this was the latest version (pointed to by symlink), we need to update the symlink
+		// to point to the next most recent version, or remove it if no versions remain
+		linkPath := fs.getObjectPath(bucket, key)
+		if target, err := os.Readlink(linkPath); err == nil {
+			if target == versionDir {
+				// The deleted version was the latest, remove symlink for now
+				// TODO: In a complete implementation, we should find the next version and update the symlink
+				os.Remove(linkPath)
+			}
+		}
+
+		return &VersionInfo{
+			VersionID:      versionID,
+			IsDeleteMarker: false,
+		}, nil
+	}
+
+	// Non-versioned delete or versioning suspended
 	objectPath := fs.getObjectPath(bucket, key)
 	metadataPath := fs.getMetadataPath(bucket, key)
 
 	// Delete object file
 	if err := os.Remove(objectPath); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("failed to delete object: %w", err)
+		return nil, fmt.Errorf("failed to delete object: %w", err)
 	}
 
 	// Delete metadata file
 	if err := os.Remove(metadataPath); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("failed to delete metadata: %w", err)
+		return nil, fmt.Errorf("failed to delete metadata: %w", err)
 	}
 
 	// Clean up empty parent directories
 	fs.cleanupEmptyDirs(bucket, key)
 
-	return nil
+	return &VersionInfo{VersionID: "null"}, nil
 }
 
 // cleanupEmptyDirs removes empty parent directories after deleting an object
@@ -840,7 +1056,7 @@ func (fs *LocalFS) UploadPart(bucket, key, uploadID string, partNumber int, data
 }
 
 // CompleteMultipartUpload completes a multipart upload
-func (fs *LocalFS) CompleteMultipartUpload(bucket, key, uploadID string, parts []CompletedPart) (*ObjectMetadata, error) {
+func (fs *LocalFS) CompleteMultipartUpload(bucket, key, uploadID string, parts []CompletedPart) (*ObjectInfo, error) {
 	if err := validateBucketName(bucket); err != nil {
 		return nil, err
 	}
@@ -914,39 +1130,19 @@ func (fs *LocalFS) CompleteMultipartUpload(bucket, key, uploadID string, parts [
 		}
 	}
 
-	// Create final object
-	objectPath := fs.getObjectPath(bucket, key)
-	if err := os.MkdirAll(filepath.Dir(objectPath), 0700); err != nil {
-		return nil, fmt.Errorf("failed to create object directory: %w", err)
-	}
-
-	// Create temporary file for final object
-	tempFile, err := os.CreateTemp(filepath.Dir(objectPath), ".tmp-")
+	// Check versioning status
+	versioningStatus, err := fs.GetBucketVersioning(bucket)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create temp file: %w", err)
+		return nil, err
 	}
-	tempPath := tempFile.Name()
-	defer os.Remove(tempPath)
 
-	// Combine parts
-	for _, part := range parts {
-		partPath := fs.getPartPath(bucket, uploadID, part.PartNumber)
-		partFile, err := os.Open(partPath)
+	// Generate version ID if versioning is enabled
+	versionID := "null"
+	if versioningStatus == VersioningEnabled {
+		versionID, err = GenerateVersionID()
 		if err != nil {
-			tempFile.Close()
-			return nil, fmt.Errorf("failed to open part: %w", err)
+			return nil, fmt.Errorf("failed to generate version ID: %w", err)
 		}
-
-		if _, err := io.Copy(tempFile, partFile); err != nil {
-			partFile.Close()
-			tempFile.Close()
-			return nil, fmt.Errorf("failed to copy part: %w", err)
-		}
-		partFile.Close()
-	}
-
-	if err := tempFile.Close(); err != nil {
-		return nil, fmt.Errorf("failed to close temp file: %w", err)
 	}
 
 	// Calculate multipart ETag
@@ -958,21 +1154,136 @@ func (fs *LocalFS) CompleteMultipartUpload(bucket, key, uploadID string, parts [
 	metadata.Size = totalSize
 	metadata.LastModified = time.Now().UTC()
 
-	// Save object metadata
-	if err := fs.saveMetadata(bucket, key, metadata); err != nil {
-		return nil, err
-	}
+	var finalObjectPath string
+	var finalDataPath string
 
-	// Move temp file to final location
-	if err := os.Rename(tempPath, objectPath); err != nil {
-		return nil, fmt.Errorf("failed to move object: %w", err)
+	if versioningStatus == VersioningEnabled {
+		// Versioned storage: save to .versions/{key}/{versionID}/
+		versionDir := fs.versionedObjectPath(bucket, key, versionID)
+		if err := os.MkdirAll(versionDir, 0700); err != nil {
+			return nil, fmt.Errorf("failed to create version directory: %w", err)
+		}
+
+		finalDataPath = filepath.Join(versionDir, "data")
+
+		// Create temporary file for combining parts
+		tempFile, err := os.CreateTemp(versionDir, ".tmp-")
+		if err != nil {
+			return nil, fmt.Errorf("failed to create temp file: %w", err)
+		}
+		tempPath := tempFile.Name()
+		defer os.Remove(tempPath)
+
+		// Combine parts
+		for _, part := range parts {
+			partPath := fs.getPartPath(bucket, uploadID, part.PartNumber)
+			partFile, err := os.Open(partPath)
+			if err != nil {
+				tempFile.Close()
+				return nil, fmt.Errorf("failed to open part: %w", err)
+			}
+
+			if _, err := io.Copy(tempFile, partFile); err != nil {
+				partFile.Close()
+				tempFile.Close()
+				return nil, fmt.Errorf("failed to copy part: %w", err)
+			}
+			partFile.Close()
+		}
+
+		if err := tempFile.Close(); err != nil {
+			return nil, fmt.Errorf("failed to close temp file: %w", err)
+		}
+
+		// Move temp file to final data location
+		if err := os.Rename(tempPath, finalDataPath); err != nil {
+			return nil, fmt.Errorf("failed to move object: %w", err)
+		}
+
+		// Save version metadata
+		vMeta := VersionMetadata{
+			ContentType: metadata.ContentType,
+			ETag:        metadata.ETag,
+			Size:        metadata.Size,
+			Metadata:    metadata.CustomMetadata,
+			VersionID:   versionID,
+		}
+
+		metaJSON, err := json.Marshal(vMeta)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal version metadata: %w", err)
+		}
+
+		metaPath := filepath.Join(versionDir, ".meta")
+		if err := os.WriteFile(metaPath, metaJSON, 0600); err != nil {
+			return nil, fmt.Errorf("failed to write version metadata: %w", err)
+		}
+
+		// Update symlink to point to the new version
+		linkPath := fs.getObjectPath(bucket, key)
+		os.Remove(linkPath) // Remove old symlink if exists
+		if err := os.Symlink(versionDir, linkPath); err != nil {
+			return nil, fmt.Errorf("failed to create symlink: %w", err)
+		}
+
+		finalObjectPath = linkPath
+	} else {
+		// Non-versioned storage: save to regular path
+		finalObjectPath = fs.getObjectPath(bucket, key)
+		if err := os.MkdirAll(filepath.Dir(finalObjectPath), 0700); err != nil {
+			return nil, fmt.Errorf("failed to create object directory: %w", err)
+		}
+
+		// Create temporary file for combining parts
+		tempFile, err := os.CreateTemp(filepath.Dir(finalObjectPath), ".tmp-")
+		if err != nil {
+			return nil, fmt.Errorf("failed to create temp file: %w", err)
+		}
+		tempPath := tempFile.Name()
+		defer os.Remove(tempPath)
+
+		// Combine parts
+		for _, part := range parts {
+			partPath := fs.getPartPath(bucket, uploadID, part.PartNumber)
+			partFile, err := os.Open(partPath)
+			if err != nil {
+				tempFile.Close()
+				return nil, fmt.Errorf("failed to open part: %w", err)
+			}
+
+			if _, err := io.Copy(tempFile, partFile); err != nil {
+				partFile.Close()
+				tempFile.Close()
+				return nil, fmt.Errorf("failed to copy part: %w", err)
+			}
+			partFile.Close()
+		}
+
+		if err := tempFile.Close(); err != nil {
+			return nil, fmt.Errorf("failed to close temp file: %w", err)
+		}
+
+		// Move temp file to final location
+		if err := os.Rename(tempPath, finalObjectPath); err != nil {
+			return nil, fmt.Errorf("failed to move object: %w", err)
+		}
+
+		// Save object metadata
+		if err := fs.saveMetadata(bucket, key, metadata); err != nil {
+			return nil, err
+		}
 	}
 
 	// Clean up multipart upload
 	uploadPath := fs.getUploadPath(bucket, uploadID)
 	os.RemoveAll(uploadPath)
 
-	return &metadata, nil
+	return &ObjectInfo{
+		Key:       key,
+		Metadata:  metadata,
+		VersionID: versionID,
+		IsLatest:  true,
+	}, nil
 }
 
 // AbortMultipartUpload aborts a multipart upload
@@ -1226,4 +1537,270 @@ func (fs *LocalFS) CopyObject(srcBucket, srcKey, destBucket, destKey string, opt
 	}
 
 	return &destMetadata, nil
+}
+
+// Versioning-related helper methods
+
+// versioningConfigPath returns the path to the versioning configuration file
+func (fs *LocalFS) versioningConfigPath(bucket string) string {
+	return filepath.Join(fs.getBucketPath(bucket), ".versioning")
+}
+
+// versionedObjectDir returns the directory path for versioned objects
+func (fs *LocalFS) versionedObjectDir(bucket, key string) string {
+	return filepath.Join(fs.getBucketPath(bucket), ".versions", key)
+}
+
+// versionedObjectPath returns the directory path for a specific version
+func (fs *LocalFS) versionedObjectPath(bucket, key, versionID string) string {
+	return filepath.Join(fs.versionedObjectDir(bucket, key), versionID)
+}
+
+// PutBucketVersioning sets the versioning state for a bucket
+func (fs *LocalFS) PutBucketVersioning(bucket string, status VersioningStatus) error {
+	if err := validateBucketName(bucket); err != nil {
+		return err
+	}
+
+	bucketPath := fs.getBucketPath(bucket)
+	if bucketPath == "" {
+		return storageerrors.ErrInvalidBucketName
+	}
+
+	// Check if bucket exists
+	if _, err := os.Stat(bucketPath); os.IsNotExist(err) {
+		return storageerrors.ErrBucketNotFound
+	}
+
+	// Validate status
+	if status != VersioningEnabled && status != VersioningSuspended {
+		return fmt.Errorf("invalid versioning status: %s", status)
+	}
+
+	// Save versioning configuration
+	configPath := fs.versioningConfigPath(bucket)
+	data := []byte(status)
+	if err := os.WriteFile(configPath, data, 0600); err != nil {
+		return fmt.Errorf("failed to write versioning config: %w", err)
+	}
+
+	return nil
+}
+
+// GetBucketVersioning retrieves the versioning state for a bucket
+func (fs *LocalFS) GetBucketVersioning(bucket string) (VersioningStatus, error) {
+	if err := validateBucketName(bucket); err != nil {
+		return VersioningUnversioned, err
+	}
+
+	configPath := fs.versioningConfigPath(bucket)
+	data, err := os.ReadFile(configPath)
+	if os.IsNotExist(err) {
+		// No versioning configured, return default (unversioned)
+		return VersioningUnversioned, nil
+	}
+	if err != nil {
+		return VersioningUnversioned, fmt.Errorf("failed to read versioning config: %w", err)
+	}
+
+	return VersioningStatus(data), nil
+}
+
+// getLatestVersion returns the version ID of the latest version by following the symlink
+func (fs *LocalFS) getLatestVersion(bucket, key string) (versionID string, isDeleteMarker bool, err error) {
+	linkPath := fs.getObjectPath(bucket, key)
+	target, err := os.Readlink(linkPath)
+	if err != nil {
+		return "", false, err
+	}
+
+	// Extract version ID from the symlink target
+	versionID = filepath.Base(target)
+
+	// Check if data file exists to determine if it's a delete marker
+	dataPath := filepath.Join(target, "data")
+	if _, err := os.Stat(dataPath); os.IsNotExist(err) {
+		// No data file means it's a delete marker
+		return versionID, true, nil
+	}
+
+	return versionID, false, nil
+}
+
+// versionEntry represents a version for sorting
+type versionEntry struct {
+	key            string
+	versionID      string
+	isDeleteMarker bool
+	lastModified   time.Time
+	objectInfo     *ObjectInfo
+	deleteInfo     *VersionInfo
+}
+
+// ListObjectVersions lists all versions of objects in a bucket
+func (fs *LocalFS) ListObjectVersions(bucket, prefix, keyMarker, versionIDMarker string, maxKeys int) ([]ObjectInfo, []VersionInfo, bool, error) {
+	if err := validateBucketName(bucket); err != nil {
+		return nil, nil, false, err
+	}
+
+	versionsDir := filepath.Join(fs.getBucketPath(bucket), ".versions")
+
+	// Collect all versions
+	var entries []versionEntry
+
+	// Check if .versions directory exists
+	if _, err := os.Stat(versionsDir); os.IsNotExist(err) {
+		// No versions yet
+		return []ObjectInfo{}, []VersionInfo{}, false, nil
+	}
+
+	// Walk through the .versions directory
+	err := filepath.Walk(versionsDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return nil // Skip errors
+		}
+
+		if !info.IsDir() {
+			return nil // Skip files
+		}
+
+		// Check if this is a version directory (contains .meta)
+		metaPath := filepath.Join(path, ".meta")
+		if _, err := os.Stat(metaPath); err != nil {
+			return nil // No .meta file, skip
+		}
+
+		// Extract key and version ID from path
+		rel, _ := filepath.Rel(versionsDir, path)
+		parts := strings.Split(rel, string(filepath.Separator))
+		if len(parts) < 2 {
+			return nil
+		}
+
+		key := strings.Join(parts[:len(parts)-1], "/")
+		versionID := parts[len(parts)-1]
+
+		// Apply prefix filter
+		if prefix != "" && !strings.HasPrefix(key, prefix) {
+			return nil
+		}
+
+		// Read metadata
+		metaData, err := os.ReadFile(metaPath)
+		if err != nil {
+			return nil
+		}
+
+		// Check if data file exists to determine if it's a delete marker
+		dataPath := filepath.Join(path, "data")
+		_, dataErr := os.Stat(dataPath)
+		isDeleteMarker := os.IsNotExist(dataErr)
+
+		entry := versionEntry{
+			key:            key,
+			versionID:      versionID,
+			isDeleteMarker: isDeleteMarker,
+			lastModified:   info.ModTime().UTC(),
+		}
+
+		if isDeleteMarker {
+			// This is a delete marker
+			var dmMeta DeleteMarkerMetadata
+			if err := json.Unmarshal(metaData, &dmMeta); err != nil {
+				return nil
+			}
+
+			entry.deleteInfo = &VersionInfo{
+				VersionID:      versionID,
+				IsDeleteMarker: true,
+			}
+		} else {
+			// This is a regular version
+			var vMeta VersionMetadata
+			if err := json.Unmarshal(metaData, &vMeta); err != nil {
+				return nil
+			}
+
+			fileInfo, _ := os.Stat(dataPath)
+
+			entry.objectInfo = &ObjectInfo{
+				Key:       key,
+				VersionID: versionID,
+				Metadata: ObjectMetadata{
+					Size:         vMeta.Size,
+					ETag:         vMeta.ETag,
+					ContentType:  vMeta.ContentType,
+					LastModified: fileInfo.ModTime().UTC(),
+				},
+			}
+		}
+
+		entries = append(entries, entry)
+		return nil
+	})
+
+	if err != nil {
+		return nil, nil, false, err
+	}
+
+	// Sort entries: first by key (ascending), then by lastModified (descending - newest first)
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].key != entries[j].key {
+			return entries[i].key < entries[j].key
+		}
+		return entries[i].lastModified.After(entries[j].lastModified)
+	})
+
+	// Determine IsLatest for each key
+	latestVersions := make(map[string]string)
+	for _, entry := range entries {
+		if _, exists := latestVersions[entry.key]; !exists {
+			// This is the first (latest) version we encounter for this key
+			latestVersions[entry.key] = entry.versionID
+		}
+	}
+
+	// Apply pagination (keyMarker and versionIDMarker)
+	var filteredEntries []versionEntry
+	skipUntilAfterMarker := keyMarker != "" || versionIDMarker != ""
+
+	for _, entry := range entries {
+		if skipUntilAfterMarker {
+			// Skip entries until we pass the marker
+			if entry.key < keyMarker {
+				continue
+			}
+			if entry.key == keyMarker && versionIDMarker != "" && entry.versionID <= versionIDMarker {
+				continue
+			}
+			skipUntilAfterMarker = false
+		}
+
+		filteredEntries = append(filteredEntries, entry)
+	}
+
+	// Apply maxKeys limit
+	isTruncated := false
+	if maxKeys > 0 && len(filteredEntries) > maxKeys {
+		filteredEntries = filteredEntries[:maxKeys]
+		isTruncated = true
+	}
+
+	// Build result lists
+	var objects []ObjectInfo
+	var deleteMarkers []VersionInfo
+
+	for _, entry := range filteredEntries {
+		isLatest := latestVersions[entry.key] == entry.versionID
+
+		if entry.isDeleteMarker {
+			entry.deleteInfo.IsLatest = isLatest
+			deleteMarkers = append(deleteMarkers, *entry.deleteInfo)
+		} else {
+			entry.objectInfo.IsLatest = isLatest
+			objects = append(objects, *entry.objectInfo)
+		}
+	}
+
+	return objects, deleteMarkers, isTruncated, nil
 }

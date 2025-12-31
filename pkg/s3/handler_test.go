@@ -249,7 +249,7 @@ func TestDeleteObject(t *testing.T) {
 	}
 
 	// Verify object is deleted
-	_, err := handler.storage.HeadObject("test-bucket", "test.txt")
+	_, err := handler.storage.HeadObject("test-bucket", "test.txt", "")
 	if err == nil {
 		t.Error("Object was not deleted")
 	}
@@ -1152,12 +1152,12 @@ func TestDeleteObjects(t *testing.T) {
 	}
 
 	// Verify objects are deleted
-	_, err := handler.storage.HeadObject("test-bucket", "object1.txt")
+	_, err := handler.storage.HeadObject("test-bucket", "object1.txt", "")
 	if err == nil {
 		t.Error("object1.txt should have been deleted")
 	}
 
-	_, err = handler.storage.HeadObject("test-bucket", "object2.txt")
+	_, err = handler.storage.HeadObject("test-bucket", "object2.txt", "")
 	if err == nil {
 		t.Error("object2.txt should have been deleted")
 	}
@@ -1518,7 +1518,7 @@ func TestUnsupportedBucketQueryParameters(t *testing.T) {
 	handler.ServeHTTP(w, req)
 
 	unsupportedParams := []string{
-		"versioning", "acl", "cors", "website", "logging", "policy",
+		"acl", "cors", "website", "logging", "policy",
 		"location", "lifecycle", "replication", "tagging", "requestPayment",
 		"analytics", "metrics", "inventory", "encryption", "accelerate",
 		"notification", "object-lock", "intelligent-tiering", "ownership-controls",
@@ -1937,7 +1937,7 @@ func TestRangeRequestIfRange(t *testing.T) {
 	})
 
 	// Get the ETag
-	metadata, _ := handler.storage.HeadObject(bucket, key)
+	metadata, _ := handler.storage.HeadObject(bucket, key, "")
 	etag := fmt.Sprintf(`"%s"`, metadata.ETag)
 
 	tests := []struct {

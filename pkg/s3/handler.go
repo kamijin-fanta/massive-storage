@@ -131,6 +131,19 @@ func (h *Handler) handleListBuckets(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleBucketOperation(w http.ResponseWriter, r *http.Request, bucket string) {
 	query := r.URL.Query()
 
+	// Check for versioning operation
+	if _, hasVersioning := query["versioning"]; hasVersioning {
+		if r.Method == http.MethodPut {
+			h.handlePutBucketVersioning(w, r, bucket)
+			return
+		} else if r.Method == http.MethodGet {
+			h.handleGetBucketVersioning(w, r, bucket)
+			return
+		}
+		WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket)
+		return
+	}
+
 	// Check for DeleteObjects operation
 	if _, hasDelete := query["delete"]; hasDelete {
 		if r.Method == http.MethodPost {
@@ -143,7 +156,7 @@ func (h *Handler) handleBucketOperation(w http.ResponseWriter, r *http.Request, 
 
 	// Check for unsupported query parameters
 	unsupportedParams := []string{
-		"versioning", "acl", "cors", "website", "logging", "policy",
+		"acl", "cors", "website", "logging", "policy",
 		"location", "lifecycle", "replication", "tagging", "requestPayment",
 		"analytics", "metrics", "inventory", "encryption", "accelerate",
 		"notification", "object-lock", "intelligent-tiering", "ownership-controls",
@@ -161,6 +174,11 @@ func (h *Handler) handleBucketOperation(w http.ResponseWriter, r *http.Request, 
 		// HeadBucket
 		h.handleHeadBucket(w, r, bucket)
 	case http.MethodGet:
+		// Check for ListObjectVersions
+		if _, hasVersions := query["versions"]; hasVersions {
+			h.handleListObjectVersions(w, r, bucket)
+			return
+		}
 		// Validate list-type parameter for ListObjectsV2
 		listType := query.Get("list-type")
 		if listType == "2" {
@@ -425,8 +443,9 @@ func (h *Handler) handleObjectOperation(w http.ResponseWriter, r *http.Request, 
 // handleHeadObject handles HEAD /{bucket}/{key}
 func (h *Handler) handleHeadObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	rangeHeader := r.Header.Get("Range")
+	versionID := r.URL.Query().Get("versionId")
 
-	metadata, err := h.storage.HeadObject(bucket, key)
+	metadata, err := h.storage.HeadObject(bucket, key, versionID)
 	if err != nil {
 		errCode := ConvertStorageError(err)
 		WriteErrorResponse(w, errCode, "/"+bucket+"/"+key)
@@ -477,9 +496,10 @@ func (h *Handler) handleGetObject(w http.ResponseWriter, r *http.Request, bucket
 	// Get Range and If-Range headers
 	rangeHeader := r.Header.Get("Range")
 	ifRange := r.Header.Get("If-Range")
+	versionID := r.URL.Query().Get("versionId")
 
 	// First get object metadata to check size
-	metadata, err := h.storage.HeadObject(bucket, key)
+	metadata, err := h.storage.HeadObject(bucket, key, versionID)
 	if err != nil {
 		errCode := ConvertStorageError(err)
 		WriteErrorResponse(w, errCode, "/"+bucket+"/"+key)
@@ -527,7 +547,7 @@ func (h *Handler) handleGetObject(w http.ResponseWriter, r *http.Request, bucket
 	}
 
 	// Get object (with range if specified)
-	reader, objMetadata, err := h.storage.GetObjectRange(bucket, key, rangeInfo)
+	reader, objMetadata, err := h.storage.GetObjectRange(bucket, key, versionID, rangeInfo)
 	if err != nil {
 		errCode := ConvertStorageError(err)
 		WriteErrorResponse(w, errCode, "/"+bucket+"/"+key)
@@ -669,7 +689,7 @@ func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, bucket
 		CustomMetadata: customMetadata,
 	}
 
-	err := h.storage.PutObject(bucket, key, bodyReader, metadata)
+	objInfo, err := h.storage.PutObject(bucket, key, bodyReader, metadata)
 	if err != nil {
 		errCode := ConvertStorageError(err)
 		WriteErrorResponse(w, errCode, "/"+bucket+"/"+key)
@@ -679,13 +699,13 @@ func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, bucket
 	// Validate trailer checksums if present (from aws-chunked encoding)
 	if len(trailers) > 0 {
 		// Get the stored object metadata for checksum comparison
-		objMeta, err := h.storage.HeadObject(bucket, key)
+		objMeta, err := h.storage.HeadObject(bucket, key, objInfo.VersionID)
 		if err == nil && objMeta.Checksums != nil {
 			// Validate trailer checksums
 			if trailerCRC64 := trailers["x-amz-checksum-crc64nvme"]; trailerCRC64 != "" {
 				if objMeta.Checksums.CRC64NVME != trailerCRC64 {
 					// Checksum mismatch - delete the object and return error
-					h.storage.DeleteObject(bucket, key)
+					h.storage.DeleteObject(bucket, key, objInfo.VersionID)
 					WriteErrorResponse(w, ErrCodeInvalidDigest, "/"+bucket+"/"+key)
 					return
 				}
@@ -693,16 +713,16 @@ func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, bucket
 		}
 	}
 
-	// Get the object metadata to return ETag and checksums
-	objMeta, err := h.storage.HeadObject(bucket, key)
-	if err == nil {
-		w.Header().Set("ETag", fmt.Sprintf(`"%s"`, objMeta.ETag))
+	// Return ETag, checksums and version ID from the created object
+	w.Header().Set("ETag", fmt.Sprintf(`"%s"`, objInfo.Metadata.ETag))
+	if objInfo.VersionID != "" {
+		w.Header().Set("x-amz-version-id", objInfo.VersionID)
+	}
 
-		// Add checksum headers if available
-		if objMeta.Checksums != nil {
-			if objMeta.Checksums.CRC64NVME != "" {
-				w.Header().Set("x-amz-checksum-crc64nvme", objMeta.Checksums.CRC64NVME)
-			}
+	// Add checksum headers if available
+	if objInfo.Metadata.Checksums != nil {
+		if objInfo.Metadata.Checksums.CRC64NVME != "" {
+			w.Header().Set("x-amz-checksum-crc64nvme", objInfo.Metadata.Checksums.CRC64NVME)
 		}
 	}
 
@@ -711,7 +731,9 @@ func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, bucket
 
 // handleDeleteObject handles DELETE /{bucket}/{key}
 func (h *Handler) handleDeleteObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
-	err := h.storage.DeleteObject(bucket, key)
+	versionID := r.URL.Query().Get("versionId")
+
+	versionInfo, err := h.storage.DeleteObject(bucket, key, versionID)
 	if err != nil {
 		// S3 returns 204 even if the object doesn't exist
 		// But we'll follow the spec and return error for bucket not found
@@ -719,6 +741,14 @@ func (h *Handler) handleDeleteObject(w http.ResponseWriter, r *http.Request, buc
 		if errCode.Code != "NoSuchKey" {
 			WriteErrorResponse(w, errCode, "/"+bucket+"/"+key)
 			return
+		}
+	}
+
+	// Return version information if available
+	if versionInfo != nil && versionInfo.VersionID != "" {
+		w.Header().Set("x-amz-version-id", versionInfo.VersionID)
+		if versionInfo.IsDeleteMarker {
+			w.Header().Set("x-amz-delete-marker", "true")
 		}
 	}
 
@@ -773,7 +803,7 @@ func (h *Handler) handleDeleteObjects(w http.ResponseWriter, r *http.Request, bu
 		}
 
 		// Attempt to delete the object
-		err := h.storage.DeleteObject(bucket, obj.Key)
+		versionInfo, err := h.storage.DeleteObject(bucket, obj.Key, obj.VersionId)
 
 		if err != nil {
 			// Convert storage error to S3 error
@@ -796,9 +826,13 @@ func (h *Handler) handleDeleteObjects(w http.ResponseWriter, r *http.Request, bu
 			}
 		} else {
 			// Successfully deleted
+			resultVersionID := obj.VersionId
+			if versionInfo != nil && versionInfo.VersionID != "" {
+				resultVersionID = versionInfo.VersionID
+			}
 			deleted = append(deleted, DeletedObject{
 				Key:       obj.Key,
-				VersionId: obj.VersionId,
+				VersionId: resultVersionID,
 			})
 		}
 	}
@@ -1031,7 +1065,7 @@ func (h *Handler) handleCompleteMultipartUpload(w http.ResponseWriter, r *http.R
 	}
 
 	// Complete multipart upload
-	metadata, err := h.storage.CompleteMultipartUpload(bucket, key, uploadID, parts)
+	objInfo, err := h.storage.CompleteMultipartUpload(bucket, key, uploadID, parts)
 	if err != nil {
 		errCode := ConvertStorageError(err)
 		WriteErrorResponse(w, errCode, "/"+bucket+"/"+key)
@@ -1045,7 +1079,12 @@ func (h *Handler) handleCompleteMultipartUpload(w http.ResponseWriter, r *http.R
 		Location: location,
 		Bucket:   bucket,
 		Key:      key,
-		ETag:     fmt.Sprintf(`"%s"`, metadata.ETag),
+		ETag:     fmt.Sprintf(`"%s"`, objInfo.Metadata.ETag),
+	}
+
+	// Add version ID header if available
+	if objInfo.VersionID != "" {
+		w.Header().Set("x-amz-version-id", objInfo.VersionID)
 	}
 
 	w.Header().Set("Content-Type", "application/xml")
@@ -1172,8 +1211,11 @@ func (h *Handler) handleCopyObject(w http.ResponseWriter, r *http.Request, destB
 
 	srcBucket, srcKey := parts[0], parts[1]
 
+	// Get source version ID if specified
+	srcVersionID := r.Header.Get("x-amz-copy-source-version-id")
+
 	// Get source object metadata and check conditions
-	srcMetadata, err := h.storage.HeadObject(srcBucket, srcKey)
+	srcMetadata, err := h.storage.HeadObject(srcBucket, srcKey, srcVersionID)
 	if err != nil {
 		errCode := ConvertStorageError(err)
 		WriteErrorResponse(w, errCode, "/"+destBucket+"/"+destKey)
@@ -1273,4 +1315,158 @@ func checkCopyConditions(r *http.Request, srcMetadata *storage.ObjectMetadata) b
 	}
 
 	return true
+}
+
+// handlePutBucketVersioning handles PUT /{bucket}?versioning
+func (h *Handler) handlePutBucketVersioning(w http.ResponseWriter, r *http.Request, bucket string) {
+	// Parse request body
+	var config VersioningConfiguration
+	if err := xml.NewDecoder(r.Body).Decode(&config); err != nil {
+		WriteErrorResponse(w, ErrCodeMalformedXML, "/"+bucket+"?versioning")
+		return
+	}
+
+	// Validate status
+	var status storage.VersioningStatus
+	switch config.Status {
+	case "Enabled":
+		status = storage.VersioningEnabled
+	case "Suspended":
+		status = storage.VersioningSuspended
+	case "":
+		// Empty status is not allowed in PUT request
+		WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket+"?versioning")
+		return
+	default:
+		WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket+"?versioning")
+		return
+	}
+
+	// Set versioning status
+	err := h.storage.PutBucketVersioning(bucket, status)
+	if err != nil {
+		errCode := ConvertStorageError(err)
+		WriteErrorResponse(w, errCode, "/"+bucket+"?versioning")
+		return
+	}
+
+	w.WriteHeader(http.StatusOK)
+}
+
+// handleGetBucketVersioning handles GET /{bucket}?versioning
+func (h *Handler) handleGetBucketVersioning(w http.ResponseWriter, r *http.Request, bucket string) {
+	status, err := h.storage.GetBucketVersioning(bucket)
+	if err != nil {
+		errCode := ConvertStorageError(err)
+		WriteErrorResponse(w, errCode, "/"+bucket+"?versioning")
+		return
+	}
+
+	// Build response
+	result := VersioningConfiguration{
+		Xmlns: "http://s3.amazonaws.com/doc/2006-03-01/",
+	}
+
+	// Map storage status to S3 status
+	switch status {
+	case storage.VersioningEnabled:
+		result.Status = "Enabled"
+	case storage.VersioningSuspended:
+		result.Status = "Suspended"
+	case storage.VersioningUnversioned:
+		// For unversioned buckets, return empty status (no Status element)
+		result.Status = ""
+	}
+
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusOK)
+	xml.NewEncoder(w).Encode(result)
+}
+
+// handleListObjectVersions handles GET /{bucket}?versions
+func (h *Handler) handleListObjectVersions(w http.ResponseWriter, r *http.Request, bucket string) {
+	query := r.URL.Query()
+
+	// Parse query parameters
+	prefix := query.Get("prefix")
+	keyMarker := query.Get("key-marker")
+	versionIDMarker := query.Get("version-id-marker")
+	maxKeysStr := query.Get("max-keys")
+
+	maxKeys := 1000 // Default max-keys
+	if maxKeysStr != "" {
+		parsed, err := strconv.Atoi(maxKeysStr)
+		if err != nil || parsed < 0 {
+			WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket+"?versions")
+			return
+		}
+		if parsed > 0 {
+			maxKeys = parsed
+		}
+	}
+
+	// Call storage layer
+	objects, deleteMarkers, isTruncated, err := h.storage.ListObjectVersions(bucket, prefix, keyMarker, versionIDMarker, maxKeys)
+	if err != nil {
+		errCode := ConvertStorageError(err)
+		WriteErrorResponse(w, errCode, "/"+bucket+"?versions")
+		return
+	}
+
+	// Build response
+	result := ListVersionsResult{
+		Xmlns:       "http://s3.amazonaws.com/doc/2006-03-01/",
+		Name:        bucket,
+		Prefix:      prefix,
+		MaxKeys:     maxKeys,
+		IsTruncated: isTruncated,
+		KeyMarker:   keyMarker,
+		VersionIdMarker: versionIDMarker,
+	}
+
+	// Add version entries
+	for _, obj := range objects {
+		result.Versions = append(result.Versions, VersionEntry{
+			Key:          obj.Key,
+			VersionId:    obj.VersionID,
+			IsLatest:     obj.IsLatest,
+			LastModified: obj.Metadata.LastModified,
+			ETag:         fmt.Sprintf(`"%s"`, obj.Metadata.ETag),
+			Size:         obj.Metadata.Size,
+			StorageClass: "STANDARD",
+			Owner: Owner{
+				ID:          "massive-storage",
+				DisplayName: "massive-storage",
+			},
+		})
+	}
+
+	// Add delete marker entries
+	for i, dm := range deleteMarkers {
+		// Find corresponding object to get LastModified
+		// DeleteMarkers are returned separately but we need timestamp
+		if i < len(objects) && objects[i].Key == dm.VersionID {
+			result.DeleteMarkers = append(result.DeleteMarkers, DeleteMarkerEntry{
+				Key:          objects[i].Key,
+				VersionId:    dm.VersionID,
+				IsLatest:     dm.IsLatest,
+				LastModified: objects[i].Metadata.LastModified,
+				Owner: Owner{
+					ID:          "massive-storage",
+					DisplayName: "massive-storage",
+				},
+			})
+		}
+	}
+
+	// Determine next markers if truncated
+	if isTruncated && len(objects) > 0 {
+		lastObj := objects[len(objects)-1]
+		result.NextKeyMarker = lastObj.Key
+		result.NextVersionIdMarker = lastObj.VersionID
+	}
+
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusOK)
+	xml.NewEncoder(w).Encode(result)
 }

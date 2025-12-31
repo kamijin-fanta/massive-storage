@@ -52,6 +52,10 @@ type ObjectInfo struct {
 	Key string
 	// Metadata is the object metadata
 	Metadata ObjectMetadata
+	// VersionID is the version identifier (empty for unversioned objects)
+	VersionID string
+	// IsLatest indicates if this is the latest version (computed at runtime, not persisted)
+	IsLatest bool
 }
 
 // MultipartUploadSession holds information about a multipart upload session
@@ -95,6 +99,43 @@ type CopyObjectOptions struct {
 	ContentType string
 }
 
+// VersioningStatus represents the versioning state of a bucket
+type VersioningStatus string
+
+const (
+	// VersioningUnversioned is the default state (no versioning)
+	VersioningUnversioned VersioningStatus = ""
+	// VersioningEnabled means versioning is active
+	VersioningEnabled VersioningStatus = "Enabled"
+	// VersioningSuspended means versioning is paused
+	VersioningSuspended VersioningStatus = "Suspended"
+)
+
+// VersionInfo represents version metadata
+type VersionInfo struct {
+	// VersionID is the version identifier
+	VersionID string
+	// IsLatest indicates if this is the latest version (computed at runtime)
+	IsLatest bool
+	// IsDeleteMarker indicates if this version is a delete marker
+	IsDeleteMarker bool
+}
+
+// VersionMetadata represents metadata for a versioned object (persisted to .meta file)
+type VersionMetadata struct {
+	ContentType string            `json:"content_type"`
+	ETag        string            `json:"etag"`
+	Metadata    map[string]string `json:"metadata,omitempty"`
+	VersionID   string            `json:"version_id"`
+	Size        int64             `json:"size"`
+}
+
+// DeleteMarkerMetadata represents metadata for a delete marker (persisted to .meta file)
+type DeleteMarkerMetadata struct {
+	IsDeleteMarker bool   `json:"is_delete_marker"`
+	VersionID      string `json:"version_id"`
+}
+
 // Storage defines the interface for object storage operations
 type Storage interface {
 	// Bucket operations
@@ -103,19 +144,24 @@ type Storage interface {
 	ListBuckets() ([]BucketInfo, error)
 	BucketExists(bucket string) (bool, error)
 
-	// Object operations
-	PutObject(bucket, key string, data io.Reader, metadata ObjectMetadata) error
-	GetObject(bucket, key string) (io.ReadCloser, *ObjectMetadata, error)
-	GetObjectRange(bucket, key string, rangeInfo *RangeInfo) (io.ReadCloser, *ObjectMetadata, error)
-	HeadObject(bucket, key string) (*ObjectMetadata, error)
-	DeleteObject(bucket, key string) error
+	// Object operations (versioning-aware)
+	PutObject(bucket, key string, data io.Reader, metadata ObjectMetadata) (*ObjectInfo, error)
+	GetObject(bucket, key string, versionID string) (io.ReadCloser, *ObjectMetadata, error)
+	GetObjectRange(bucket, key string, versionID string, rangeInfo *RangeInfo) (io.ReadCloser, *ObjectMetadata, error)
+	HeadObject(bucket, key string, versionID string) (*ObjectMetadata, error)
+	DeleteObject(bucket, key string, versionID string) (*VersionInfo, error)
 	ListObjects(bucket, prefix string) ([]ObjectInfo, error)
 	CopyObject(srcBucket, srcKey, destBucket, destKey string, opts *CopyObjectOptions) (*ObjectMetadata, error)
 
-	// Multipart upload operations
+	// Multipart upload operations (versioning-aware)
 	InitiateMultipartUpload(bucket, key string, metadata ObjectMetadata) (uploadID string, err error)
 	UploadPart(bucket, key, uploadID string, partNumber int, data io.Reader) (*PartInfo, error)
-	CompleteMultipartUpload(bucket, key, uploadID string, parts []CompletedPart) (*ObjectMetadata, error)
+	CompleteMultipartUpload(bucket, key, uploadID string, parts []CompletedPart) (*ObjectInfo, error)
 	AbortMultipartUpload(bucket, key, uploadID string) error
 	ListParts(bucket, key, uploadID string, partNumberMarker int, maxParts int) ([]PartInfo, bool, error)
+
+	// Versioning operations
+	PutBucketVersioning(bucket string, status VersioningStatus) error
+	GetBucketVersioning(bucket string) (VersioningStatus, error)
+	ListObjectVersions(bucket, prefix, keyMarker, versionIDMarker string, maxKeys int) ([]ObjectInfo, []VersionInfo, bool, error)
 }
