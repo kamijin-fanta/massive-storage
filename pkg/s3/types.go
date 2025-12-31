@@ -161,3 +161,11 @@ type Part struct {
 	ETag         string `xml:"ETag"`
 	Size         int64  `xml:"Size"`
 }
+
+// CopyObjectResult is the XML response for CopyObject
+type CopyObjectResult struct {
+	XMLName      xml.Name `xml:"CopyObjectResult"`
+	Xmlns        string   `xml:"xmlns,attr"`
+	LastModified string   `xml:"LastModified"`
+	ETag         string   `xml:"ETag"`
+}

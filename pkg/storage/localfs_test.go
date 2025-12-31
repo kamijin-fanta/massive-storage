@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"strings"
 	"testing"
 
 	storageerrors "github.com/kamijin-fanta/massive-storage/pkg/errors"
@@ -1053,5 +1054,168 @@ func TestGetObjectRangeNonExistent(t *testing.T) {
 	_, _, err := fs.GetObjectRange("test-bucket", "non-existent", &RangeInfo{Start: 0, End: 10})
 	if err != storageerrors.ErrObjectNotFound {
 		t.Errorf("Expected ErrObjectNotFound, got %v", err)
+	}
+}
+
+func TestCopyObject(t *testing.T) {
+	fs, _ := NewLocalFS(t.TempDir())
+
+	// Setup: create buckets
+	fs.CreateBucket("src-bucket")
+	fs.CreateBucket("dest-bucket")
+
+	// Setup: put source object
+	srcData := "test data for copy"
+	srcMetadata := ObjectMetadata{
+		ContentType: "text/plain",
+		CustomMetadata: map[string]string{
+			"key1": "value1",
+			"key2": "value2",
+		},
+	}
+	err := fs.PutObject("src-bucket", "source.txt", strings.NewReader(srcData), srcMetadata)
+	if err != nil {
+		t.Fatalf("Failed to put source object: %v", err)
+	}
+
+	tests := []struct {
+		name              string
+		srcBucket         string
+		srcKey            string
+		destBucket        string
+		destKey           string
+		opts              *CopyObjectOptions
+		wantErr           error
+		checkMetadata     bool
+		wantContentType   string
+		wantCustomMeta    map[string]string
+	}{
+		{
+			name:            "copy within same bucket",
+			srcBucket:       "src-bucket",
+			srcKey:          "source.txt",
+			destBucket:      "src-bucket",
+			destKey:         "copy1.txt",
+			opts:            &CopyObjectOptions{MetadataDirective: "COPY"},
+			wantErr:         nil,
+			checkMetadata:   true,
+			wantContentType: "text/plain",
+			wantCustomMeta:  map[string]string{"key1": "value1", "key2": "value2"},
+		},
+		{
+			name:            "copy across buckets",
+			srcBucket:       "src-bucket",
+			srcKey:          "source.txt",
+			destBucket:      "dest-bucket",
+			destKey:         "copy2.txt",
+			opts:            &CopyObjectOptions{MetadataDirective: "COPY"},
+			wantErr:         nil,
+			checkMetadata:   true,
+			wantContentType: "text/plain",
+			wantCustomMeta:  map[string]string{"key1": "value1", "key2": "value2"},
+		},
+		{
+			name:       "copy with metadata replace",
+			srcBucket:  "src-bucket",
+			srcKey:     "source.txt",
+			destBucket: "dest-bucket",
+			destKey:    "copy3.txt",
+			opts: &CopyObjectOptions{
+				MetadataDirective: "REPLACE",
+				ContentType:       "application/json",
+				Metadata: map[string]string{
+					"newkey": "newvalue",
+				},
+			},
+			wantErr:         nil,
+			checkMetadata:   true,
+			wantContentType: "application/json",
+			wantCustomMeta:  map[string]string{"newkey": "newvalue"},
+		},
+		{
+			name:       "copy non-existent source",
+			srcBucket:  "src-bucket",
+			srcKey:     "non-existent.txt",
+			destBucket: "dest-bucket",
+			destKey:    "copy4.txt",
+			opts:       &CopyObjectOptions{MetadataDirective: "COPY"},
+			wantErr:    storageerrors.ErrObjectNotFound,
+		},
+		{
+			name:       "copy to non-existent bucket",
+			srcBucket:  "src-bucket",
+			srcKey:     "source.txt",
+			destBucket: "non-existent-bucket",
+			destKey:    "copy5.txt",
+			opts:       &CopyObjectOptions{MetadataDirective: "COPY"},
+			wantErr:    storageerrors.ErrBucketNotFound,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			metadata, err := fs.CopyObject(tt.srcBucket, tt.srcKey, tt.destBucket, tt.destKey, tt.opts)
+
+			if err != tt.wantErr {
+				t.Errorf("CopyObject() error = %v, wantErr %v", err, tt.wantErr)
+				return
+			}
+
+			if err != nil {
+				return // Expected error
+			}
+
+			// Verify destination object exists
+			destMetadata, err := fs.HeadObject(tt.destBucket, tt.destKey)
+			if err != nil {
+				t.Errorf("HeadObject() failed for destination: %v", err)
+				return
+			}
+
+			// Verify data was copied correctly
+			reader, _, err := fs.GetObject(tt.destBucket, tt.destKey)
+			if err != nil {
+				t.Errorf("GetObject() failed: %v", err)
+				return
+			}
+			defer reader.Close()
+
+			data, err := io.ReadAll(reader)
+			if err != nil {
+				t.Errorf("ReadAll() failed: %v", err)
+				return
+			}
+
+			if string(data) != srcData {
+				t.Errorf("Copied data = %q, want %q", string(data), srcData)
+			}
+
+			// Verify metadata
+			if tt.checkMetadata {
+				if destMetadata.ContentType != tt.wantContentType {
+					t.Errorf("ContentType = %q, want %q", destMetadata.ContentType, tt.wantContentType)
+				}
+
+				if len(destMetadata.CustomMetadata) != len(tt.wantCustomMeta) {
+					t.Errorf("CustomMetadata length = %d, want %d", len(destMetadata.CustomMetadata), len(tt.wantCustomMeta))
+				}
+
+				for k, v := range tt.wantCustomMeta {
+					if destMetadata.CustomMetadata[k] != v {
+						t.Errorf("CustomMetadata[%q] = %q, want %q", k, destMetadata.CustomMetadata[k], v)
+					}
+				}
+			}
+
+			// Verify ETag matches (should be recalculated)
+			if metadata.ETag != destMetadata.ETag {
+				t.Errorf("Returned ETag = %q, stored ETag = %q", metadata.ETag, destMetadata.ETag)
+			}
+
+			// Verify size
+			if metadata.Size != int64(len(srcData)) {
+				t.Errorf("Size = %d, want %d", metadata.Size, len(srcData))
+			}
+		})
 	}
 }

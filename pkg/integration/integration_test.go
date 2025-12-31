@@ -1795,3 +1795,228 @@ func TestListPartsIntegration(t *testing.T) {
 		t.Fatalf("DeleteBucket failed: %v", err)
 	}
 }
+
+func TestCopyObjectIntegration(t *testing.T) {
+	ts := setupTestServer(t)
+	defer ts.cleanup()
+
+	// Create AWS S3 client
+	client := s3.New(s3.Options{
+		BaseEndpoint: aws.String("http://" + ts.endpoint),
+		Region:       "us-east-1",
+		Credentials:  credentials.NewStaticCredentialsProvider("test-access-key", "test-secret-key", ""),
+		UsePathStyle: true,
+	})
+
+	ctx := context.Background()
+
+	// Create buckets
+	srcBucket := "test-copy-src-bucket"
+	destBucket := "test-copy-dest-bucket"
+
+	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{
+		Bucket: aws.String(srcBucket),
+	})
+	if err != nil {
+		t.Fatalf("CreateBucket failed for source: %v", err)
+	}
+	defer client.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: aws.String(srcBucket)})
+
+	_, err = client.CreateBucket(ctx, &s3.CreateBucketInput{
+		Bucket: aws.String(destBucket),
+	})
+	if err != nil {
+		t.Fatalf("CreateBucket failed for destination: %v", err)
+	}
+	defer client.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: aws.String(destBucket)})
+
+	// Put source object
+	srcKey := "source.txt"
+	srcData := "test data for copy operation"
+	_, err = client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:      aws.String(srcBucket),
+		Key:         aws.String(srcKey),
+		Body:        strings.NewReader(srcData),
+		ContentType: aws.String("text/plain"),
+		Metadata: map[string]string{
+			"author": "testuser",
+			"version": "1.0",
+		},
+	})
+	if err != nil {
+		t.Fatalf("PutObject failed: %v", err)
+	}
+	defer client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(srcBucket), Key: aws.String(srcKey)})
+
+	t.Run("Copy within same bucket", func(t *testing.T) {
+		destKey := "copy-same-bucket.txt"
+		defer client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(srcBucket), Key: aws.String(destKey)})
+
+		// Copy object
+		copyOutput, err := client.CopyObject(ctx, &s3.CopyObjectInput{
+			Bucket:     aws.String(srcBucket),
+			Key:        aws.String(destKey),
+			CopySource: aws.String(srcBucket + "/" + srcKey),
+		})
+		if err != nil {
+			t.Fatalf("CopyObject failed: %v", err)
+		}
+
+		if copyOutput.CopyObjectResult == nil {
+			t.Fatal("CopyObjectResult is nil")
+		}
+		if copyOutput.CopyObjectResult.ETag == nil || *copyOutput.CopyObjectResult.ETag == "" {
+			t.Error("ETag is empty")
+		}
+		if copyOutput.CopyObjectResult.LastModified == nil {
+			t.Error("LastModified is nil")
+		}
+
+		// Verify copied object
+		getOutput, err := client.GetObject(ctx, &s3.GetObjectInput{
+			Bucket: aws.String(srcBucket),
+			Key:    aws.String(destKey),
+		})
+		if err != nil {
+			t.Fatalf("GetObject failed: %v", err)
+		}
+		defer getOutput.Body.Close()
+
+		data, err := io.ReadAll(getOutput.Body)
+		if err != nil {
+			t.Fatalf("ReadAll failed: %v", err)
+		}
+
+		if string(data) != srcData {
+			t.Errorf("Copied data = %q, want %q", string(data), srcData)
+		}
+
+		// Verify metadata was copied
+		if getOutput.ContentType == nil || *getOutput.ContentType != "text/plain" {
+			t.Errorf("ContentType = %v, want text/plain", getOutput.ContentType)
+		}
+		if getOutput.Metadata["author"] != "testuser" {
+			t.Errorf("Metadata[author] = %q, want testuser", getOutput.Metadata["author"])
+		}
+	})
+
+	t.Run("Copy across buckets", func(t *testing.T) {
+		destKey := "copy-cross-bucket.txt"
+		defer client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(destBucket), Key: aws.String(destKey)})
+
+		// Copy object
+		_, err := client.CopyObject(ctx, &s3.CopyObjectInput{
+			Bucket:     aws.String(destBucket),
+			Key:        aws.String(destKey),
+			CopySource: aws.String(srcBucket + "/" + srcKey),
+		})
+		if err != nil {
+			t.Fatalf("CopyObject failed: %v", err)
+		}
+
+		// Verify copied object
+		getOutput, err := client.GetObject(ctx, &s3.GetObjectInput{
+			Bucket: aws.String(destBucket),
+			Key:    aws.String(destKey),
+		})
+		if err != nil {
+			t.Fatalf("GetObject failed: %v", err)
+		}
+		defer getOutput.Body.Close()
+
+		data, err := io.ReadAll(getOutput.Body)
+		if err != nil {
+			t.Fatalf("ReadAll failed: %v", err)
+		}
+
+		if string(data) != srcData {
+			t.Errorf("Copied data = %q, want %q", string(data), srcData)
+		}
+	})
+
+	t.Run("Copy with metadata replace", func(t *testing.T) {
+		destKey := "copy-replace-metadata.txt"
+		defer client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(destBucket), Key: aws.String(destKey)})
+
+		// Copy object with metadata replacement
+		_, err := client.CopyObject(ctx, &s3.CopyObjectInput{
+			Bucket:            aws.String(destBucket),
+			Key:               aws.String(destKey),
+			CopySource:        aws.String(srcBucket + "/" + srcKey),
+			MetadataDirective: s3types.MetadataDirectiveReplace,
+			ContentType:       aws.String("application/json"),
+			Metadata: map[string]string{
+				"newkey": "newvalue",
+			},
+		})
+		if err != nil {
+			t.Fatalf("CopyObject failed: %v", err)
+		}
+
+		// Verify metadata was replaced
+		headOutput, err := client.HeadObject(ctx, &s3.HeadObjectInput{
+			Bucket: aws.String(destBucket),
+			Key:    aws.String(destKey),
+		})
+		if err != nil {
+			t.Fatalf("HeadObject failed: %v", err)
+		}
+
+		if headOutput.ContentType == nil || *headOutput.ContentType != "application/json" {
+			t.Errorf("ContentType = %v, want application/json", headOutput.ContentType)
+		}
+		if headOutput.Metadata["newkey"] != "newvalue" {
+			t.Errorf("Metadata[newkey] = %q, want newvalue", headOutput.Metadata["newkey"])
+		}
+		if _, exists := headOutput.Metadata["author"]; exists {
+			t.Error("Old metadata should not exist after REPLACE")
+		}
+	})
+
+	t.Run("Copy with conditional headers", func(t *testing.T) {
+		// Get source ETag
+		headOutput, err := client.HeadObject(ctx, &s3.HeadObjectInput{
+			Bucket: aws.String(srcBucket),
+			Key:    aws.String(srcKey),
+		})
+		if err != nil {
+			t.Fatalf("HeadObject failed: %v", err)
+		}
+
+		destKey := "copy-conditional.txt"
+		defer client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(destBucket), Key: aws.String(destKey)})
+
+		// Copy with matching ETag
+		_, err = client.CopyObject(ctx, &s3.CopyObjectInput{
+			Bucket:                aws.String(destBucket),
+			Key:                   aws.String(destKey),
+			CopySource:            aws.String(srcBucket + "/" + srcKey),
+			CopySourceIfMatch:     headOutput.ETag,
+		})
+		if err != nil {
+			t.Fatalf("CopyObject with matching ETag failed: %v", err)
+		}
+
+		// Try copy with non-matching ETag (should fail)
+		_, err = client.CopyObject(ctx, &s3.CopyObjectInput{
+			Bucket:                aws.String(destBucket),
+			Key:                   aws.String(destKey + "-fail"),
+			CopySource:            aws.String(srcBucket + "/" + srcKey),
+			CopySourceIfMatch:     aws.String("\"wrong-etag\""),
+		})
+		if err == nil {
+			t.Error("CopyObject with non-matching ETag should fail")
+		}
+	})
+
+	t.Run("Copy non-existent object", func(t *testing.T) {
+		_, err := client.CopyObject(ctx, &s3.CopyObjectInput{
+			Bucket:     aws.String(destBucket),
+			Key:        aws.String("should-not-exist.txt"),
+			CopySource: aws.String(srcBucket + "/non-existent.txt"),
+		})
+		if err == nil {
+			t.Error("CopyObject of non-existent object should fail")
+		}
+	})
+}

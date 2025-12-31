@@ -175,6 +175,13 @@ var (
 		Message:    "The requested range is not satisfiable",
 		HTTPStatus: http.StatusRequestedRangeNotSatisfiable,
 	}
+
+	// ErrCodePreconditionFailed - conditional request failed
+	ErrCodePreconditionFailed = S3ErrorCode{
+		Code:       "PreconditionFailed",
+		Message:    "At least one of the preconditions you specified did not hold",
+		HTTPStatus: http.StatusPreconditionFailed,
+	}
 )
 
 // WriteErrorResponse writes an S3-compatible error response

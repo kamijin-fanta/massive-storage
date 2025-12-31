@@ -1093,3 +1093,137 @@ func (fs *LocalFS) ListParts(bucket, key, uploadID string, partNumberMarker int,
 
 	return parts, isTruncated, nil
 }
+
+// CopyObject copies an object within the same bucket or across buckets
+func (fs *LocalFS) CopyObject(srcBucket, srcKey, destBucket, destKey string, opts *CopyObjectOptions) (*ObjectMetadata, error) {
+	// Validate source
+	if err := validateBucketName(srcBucket); err != nil {
+		return nil, err
+	}
+	if err := validateObjectKey(srcKey); err != nil {
+		return nil, err
+	}
+
+	// Validate destination
+	if err := validateBucketName(destBucket); err != nil {
+		return nil, err
+	}
+	if err := validateObjectKey(destKey); err != nil {
+		return nil, err
+	}
+
+	// Check if source bucket exists
+	srcExists, err := fs.BucketExists(srcBucket)
+	if err != nil {
+		return nil, err
+	}
+	if !srcExists {
+		return nil, storageerrors.ErrBucketNotFound
+	}
+
+	// Check if destination bucket exists
+	destExists, err := fs.BucketExists(destBucket)
+	if err != nil {
+		return nil, err
+	}
+	if !destExists {
+		return nil, storageerrors.ErrBucketNotFound
+	}
+
+	// Load source metadata (this also checks if source object exists)
+	srcMetadata, err := fs.loadMetadata(srcBucket, srcKey)
+	if err != nil {
+		return nil, err
+	}
+
+	// Check if source object file exists
+	srcPath := fs.getObjectPath(srcBucket, srcKey)
+	srcStat, err := os.Stat(srcPath)
+	if os.IsNotExist(err) {
+		return nil, storageerrors.ErrObjectNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to stat source object: %w", err)
+	}
+	if srcStat.IsDir() {
+		return nil, storageerrors.ErrObjectNotFound
+	}
+
+	// Prepare destination path
+	destPath := fs.getObjectPath(destBucket, destKey)
+	destDir := filepath.Dir(destPath)
+	bucketPath := fs.getBucketPath(destBucket)
+
+	// Create destination directory if needed
+	if destDir != bucketPath {
+		if err := os.MkdirAll(destDir, 0700); err != nil {
+			return nil, fmt.Errorf("failed to create destination directory: %w", err)
+		}
+	}
+
+	// Open source file
+	srcFile, err := os.Open(srcPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open source object: %w", err)
+	}
+	defer srcFile.Close()
+
+	// Create temporary file for destination
+	tempFile, err := os.CreateTemp(filepath.Dir(destPath), ".tmp-")
+	if err != nil {
+		return nil, fmt.Errorf("failed to create temp file: %w", err)
+	}
+	tempPath := tempFile.Name()
+	defer os.Remove(tempPath)
+
+	// Calculate checksum while copying
+	hash := md5.New()
+	multiWriter := io.MultiWriter(tempFile, hash)
+
+	written, err := io.Copy(multiWriter, srcFile)
+	if err != nil {
+		tempFile.Close()
+		return nil, fmt.Errorf("failed to copy object: %w", err)
+	}
+
+	if err := tempFile.Close(); err != nil {
+		return nil, fmt.Errorf("failed to close temp file: %w", err)
+	}
+
+	// Prepare destination metadata
+	var destMetadata ObjectMetadata
+
+	if opts != nil && opts.MetadataDirective == "REPLACE" {
+		// Replace metadata with new values
+		destMetadata.ContentType = opts.ContentType
+		destMetadata.CustomMetadata = opts.Metadata
+		// Note: Size, ETag, LastModified will be set below
+	} else {
+		// Copy metadata from source (default behavior)
+		destMetadata = *srcMetadata
+		// Note: Size, ETag, LastModified will be overwritten below
+	}
+
+	// Update destination metadata with actual values
+	destMetadata.Size = written
+	destMetadata.ETag = hex.EncodeToString(hash.Sum(nil))
+	destMetadata.LastModified = time.Now().UTC()
+
+	// Update checksums
+	if destMetadata.Checksums == nil {
+		destMetadata.Checksums = &Checksums{}
+	}
+	destMetadata.Checksums.MD5 = destMetadata.ETag
+
+	// Save destination metadata
+	if err := fs.saveMetadata(destBucket, destKey, destMetadata); err != nil {
+		return nil, err
+	}
+
+	// Atomically move temp file to destination
+	if err := os.Rename(tempPath, destPath); err != nil {
+		return nil, fmt.Errorf("failed to move object: %w", err)
+	}
+
+	return &destMetadata, nil
+}

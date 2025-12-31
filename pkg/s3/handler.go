@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -569,6 +570,12 @@ func (h *Handler) handleGetObject(w http.ResponseWriter, r *http.Request, bucket
 
 // handlePutObject handles PUT /{bucket}/{key}
 func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
+	// Check for CopyObject operation (x-amz-copy-source header)
+	if copySource := r.Header.Get("X-Amz-Copy-Source"); copySource != "" {
+		h.handleCopyObject(w, r, bucket, key)
+		return
+	}
+
 	// Handle aws-chunked encoding
 	var bodyReader io.Reader = r.Body
 	var trailers map[string]string
@@ -1137,4 +1144,133 @@ func (h *Handler) handleListParts(w http.ResponseWriter, r *http.Request, bucket
 	w.Header().Set("Content-Type", "application/xml")
 	w.WriteHeader(http.StatusOK)
 	xml.NewEncoder(w).Encode(result)
+}
+
+// handleCopyObject handles PUT /{bucket}/{key} with x-amz-copy-source header
+func (h *Handler) handleCopyObject(w http.ResponseWriter, r *http.Request, destBucket, destKey string) {
+	// Get x-amz-copy-source header
+	copySource := r.Header.Get("X-Amz-Copy-Source")
+	if copySource == "" {
+		WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+destBucket+"/"+destKey)
+		return
+	}
+
+	// URL decode
+	copySource, err := url.QueryUnescape(copySource)
+	if err != nil {
+		WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+destBucket+"/"+destKey)
+		return
+	}
+
+	// Parse copy source (format: /bucket/key or bucket/key)
+	copySource = strings.TrimPrefix(copySource, "/")
+	parts := strings.SplitN(copySource, "/", 2)
+	if len(parts) != 2 {
+		WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+destBucket+"/"+destKey)
+		return
+	}
+
+	srcBucket, srcKey := parts[0], parts[1]
+
+	// Get source object metadata and check conditions
+	srcMetadata, err := h.storage.HeadObject(srcBucket, srcKey)
+	if err != nil {
+		errCode := ConvertStorageError(err)
+		WriteErrorResponse(w, errCode, "/"+destBucket+"/"+destKey)
+		return
+	}
+
+	// Check conditional copy headers
+	if !checkCopyConditions(r, srcMetadata) {
+		WriteErrorResponse(w, ErrCodePreconditionFailed, "/"+destBucket+"/"+destKey)
+		return
+	}
+
+	// Get metadata directive
+	metadataDirective := r.Header.Get("X-Amz-Metadata-Directive")
+	if metadataDirective == "" {
+		metadataDirective = "COPY" // Default
+	}
+
+	opts := &storage.CopyObjectOptions{
+		MetadataDirective: metadataDirective,
+	}
+
+	// If REPLACE, get new metadata from headers
+	if metadataDirective == "REPLACE" {
+		opts.ContentType = r.Header.Get("Content-Type")
+		if opts.ContentType == "" {
+			opts.ContentType = "application/octet-stream"
+		}
+		opts.Metadata = make(map[string]string)
+
+		// Extract x-amz-meta-* headers
+		for key, values := range r.Header {
+			if strings.HasPrefix(strings.ToLower(key), "x-amz-meta-") {
+				metaKey := strings.TrimPrefix(strings.ToLower(key), "x-amz-meta-")
+				if len(values) > 0 {
+					opts.Metadata[metaKey] = values[0]
+				}
+			}
+		}
+	}
+
+	// Copy object
+	metadata, err := h.storage.CopyObject(srcBucket, srcKey, destBucket, destKey, opts)
+	if err != nil {
+		errCode := ConvertStorageError(err)
+		WriteErrorResponse(w, errCode, "/"+destBucket+"/"+destKey)
+		return
+	}
+
+	// Build response
+	result := CopyObjectResult{
+		Xmlns:        "http://s3.amazonaws.com/doc/2006-03-01/",
+		LastModified: metadata.LastModified.UTC().Format(time.RFC3339),
+		ETag:         "\"" + metadata.ETag + "\"",
+	}
+
+	// Return XML response
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusOK)
+	xml.NewEncoder(w).Encode(result)
+}
+
+// checkCopyConditions checks conditional copy headers
+func checkCopyConditions(r *http.Request, srcMetadata *storage.ObjectMetadata) bool {
+	// x-amz-copy-source-if-match
+	if ifMatch := r.Header.Get("X-Amz-Copy-Source-If-Match"); ifMatch != "" {
+		// Remove quotes if present
+		ifMatch = strings.Trim(ifMatch, `"`)
+		if ifMatch != srcMetadata.ETag {
+			return false
+		}
+	}
+
+	// x-amz-copy-source-if-none-match
+	if ifNoneMatch := r.Header.Get("X-Amz-Copy-Source-If-None-Match"); ifNoneMatch != "" {
+		// Remove quotes if present
+		ifNoneMatch = strings.Trim(ifNoneMatch, `"`)
+		if ifNoneMatch == srcMetadata.ETag {
+			return false
+		}
+	}
+
+	// x-amz-copy-source-if-modified-since
+	if ifModifiedSince := r.Header.Get("X-Amz-Copy-Source-If-Modified-Since"); ifModifiedSince != "" {
+		t, err := http.ParseTime(ifModifiedSince)
+		if err == nil && !srcMetadata.LastModified.After(t) {
+			return false
+		}
+	}
+
+	// x-amz-copy-source-if-unmodified-since
+	if ifUnmodifiedSince := r.Header.Get("X-Amz-Copy-Source-If-Unmodified-Since"); ifUnmodifiedSince != "" {
+		t, err := http.ParseTime(ifUnmodifiedSince)
+		if err == nil && srcMetadata.LastModified.After(t) {
+			return false
+		}
+	}
+
+	return true
 }

@@ -84,6 +84,17 @@ type RangeInfo struct {
 	End   int64 // 終了位置（inclusive）
 }
 
+// CopyObjectOptions represents options for copying an object
+type CopyObjectOptions struct {
+	// MetadataDirective specifies whether to copy or replace metadata
+	// Valid values: "COPY" (default) or "REPLACE"
+	MetadataDirective string
+	// Metadata holds new custom metadata when MetadataDirective is "REPLACE"
+	Metadata map[string]string
+	// ContentType specifies new content type when MetadataDirective is "REPLACE"
+	ContentType string
+}
+
 // Storage defines the interface for object storage operations
 type Storage interface {
 	// Bucket operations
@@ -99,6 +110,7 @@ type Storage interface {
 	HeadObject(bucket, key string) (*ObjectMetadata, error)
 	DeleteObject(bucket, key string) error
 	ListObjects(bucket, prefix string) ([]ObjectInfo, error)
+	CopyObject(srcBucket, srcKey, destBucket, destKey string, opts *CopyObjectOptions) (*ObjectMetadata, error)
 
 	// Multipart upload operations
 	InitiateMultipartUpload(bucket, key string, metadata ObjectMetadata) (uploadID string, err error)
