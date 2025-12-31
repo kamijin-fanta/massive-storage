@@ -156,7 +156,11 @@ type Storage interface {
 	GetObjectRange(bucket, key string, versionID string, rangeInfo *RangeInfo) (io.ReadCloser, *ObjectMetadata, error)
 	HeadObject(bucket, key string, versionID string) (*ObjectMetadata, error)
 	DeleteObject(bucket, key string, versionID string) (*VersionInfo, error)
-	ListObjects(bucket, prefix string) ([]ObjectInfo, error)
+	// ListObjects lists objects with pagination support
+	// Returns: objects, isTruncated, error
+	// If startAfter is empty, starts from the beginning
+	// If maxKeys is 0, uses a default limit
+	ListObjects(bucket, prefix, startAfter string, maxKeys int) ([]ObjectInfo, bool, error)
 	CopyObject(srcBucket, srcKey, destBucket, destKey string, opts *CopyObjectOptions) (*ObjectMetadata, error)
 
 	// Multipart upload operations (versioning-aware)

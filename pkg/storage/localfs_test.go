@@ -238,7 +238,7 @@ func TestListObjects(t *testing.T) {
 	}
 
 	// List all objects
-	list, err := fs.ListObjects("test-bucket", "")
+	list, isTruncated, err := fs.ListObjects("test-bucket", "", "", 1000)
 	if err != nil {
 		t.Fatalf("Failed to list objects: %v", err)
 	}
@@ -247,8 +247,12 @@ func TestListObjects(t *testing.T) {
 		t.Errorf("Expected 3 objects, got %d", len(list))
 	}
 
+	if isTruncated {
+		t.Errorf("Expected isTruncated to be false, got true")
+	}
+
 	// List with prefix
-	list, err = fs.ListObjects("test-bucket", "dir/")
+	list, isTruncated, err = fs.ListObjects("test-bucket", "dir/", "", 1000)
 	if err != nil {
 		t.Fatalf("Failed to list objects with prefix: %v", err)
 	}
@@ -258,6 +262,10 @@ func TestListObjects(t *testing.T) {
 	}
 	if list[0].Key != "dir/file3.txt" {
 		t.Errorf("Expected key dir/file3.txt, got %s", list[0].Key)
+	}
+
+	if isTruncated {
+		t.Errorf("Expected isTruncated to be false, got true")
 	}
 }
 

@@ -915,49 +915,95 @@ func (fs *LocalFS) cleanupEmptyDirs(bucket, key string) {
 	}
 }
 
-// ListObjects lists objects in a bucket with a given prefix
-func (fs *LocalFS) ListObjects(bucket, prefix string) ([]ObjectInfo, error) {
+// ListObjects lists objects in a bucket with pagination support
+// Returns: objects, isTruncated, error
+func (fs *LocalFS) ListObjects(bucket, prefix, startAfter string, maxKeys int) ([]ObjectInfo, bool, error) {
 	if err := validateBucketName(bucket); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	// Check if bucket exists
 	exists, err := fs.BucketExists(bucket)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if !exists {
-		return nil, storageerrors.ErrBucketNotFound
+		return nil, false, storageerrors.ErrBucketNotFound
+	}
+
+	// Default maxKeys if not specified
+	if maxKeys <= 0 {
+		maxKeys = 1000
 	}
 
 	bucketPath := fs.getBucketPath(bucket)
 	var objects []ObjectInfo
+	isTruncated := false
 
-	err = filepath.Walk(bucketPath, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
+	// Optimize search root based on prefix
+	searchRoot := bucketPath
+	if prefix != "" {
+		// Check if prefix represents a directory
+		prefixPath := filepath.Join(bucketPath, prefix)
+		if info, err := os.Stat(prefixPath); err == nil && info.IsDir() {
+			searchRoot = prefixPath
+		} else {
+			// Use parent directory of prefix
+			prefixDir := filepath.Dir(prefix)
+			if prefixDir != "." && prefixDir != "" {
+				searchRoot = filepath.Join(bucketPath, prefixDir)
+			}
 		}
+	}
 
-		// Skip directories and metadata files
-		if info.IsDir() || strings.HasSuffix(path, metadataSuffix) {
+	// Walk filesystem with streaming approach
+	err = filepath.WalkDir(searchRoot, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			// Ignore errors and continue walking
 			return nil
 		}
 
-		// Get relative path from bucket
-		relPath, err := filepath.Rel(bucketPath, path)
-		if err != nil {
-			return err
+		// Skip directories
+		if d.IsDir() {
+			return nil
 		}
 
-		// Check prefix
+		// Skip internal files (.metadata.json, .versioning, .versions, .uploads, etc.)
+		name := d.Name()
+		if strings.HasPrefix(name, ".") {
+			return nil
+		}
+
+		// Get relative path from bucket (this is the object key)
+		relPath, err := filepath.Rel(bucketPath, path)
+		if err != nil {
+			return nil
+		}
+
+		// Normalize path separators to forward slashes (S3 uses forward slashes)
+		relPath = filepath.ToSlash(relPath)
+
+		// Skip if path is in special directories
+		if strings.HasPrefix(relPath, ".versions/") ||
+		   strings.HasPrefix(relPath, ".uploads/") ||
+		   strings.Contains(relPath, "/.") {
+			return nil
+		}
+
+		// Apply prefix filter
 		if prefix != "" && !strings.HasPrefix(relPath, prefix) {
+			return nil
+		}
+
+		// Apply startAfter filter
+		if startAfter != "" && relPath <= startAfter {
 			return nil
 		}
 
 		// Load metadata
 		metadata, err := fs.loadMetadata(bucket, relPath)
 		if err != nil {
-			// Skip objects without metadata
+			// Skip objects without metadata (may be internal files)
 			return nil
 		}
 
@@ -966,14 +1012,25 @@ func (fs *LocalFS) ListObjects(bucket, prefix string) ([]ObjectInfo, error) {
 			Metadata: *metadata,
 		})
 
+		// Check if we've reached maxKeys
+		if len(objects) >= maxKeys {
+			isTruncated = true
+			return filepath.SkipAll // Stop walking
+		}
+
 		return nil
 	})
 
-	if err != nil {
-		return nil, fmt.Errorf("failed to walk bucket: %w", err)
+	if err != nil && err != filepath.SkipAll {
+		return nil, false, fmt.Errorf("failed to walk bucket: %w", err)
 	}
 
-	return objects, nil
+	// Sort objects by key (WalkDir order is not guaranteed to be sorted)
+	sort.Slice(objects, func(i, j int) bool {
+		return objects[i].Key < objects[j].Key
+	})
+
+	return objects, isTruncated, nil
 }
 
 // Multipart upload helper functions

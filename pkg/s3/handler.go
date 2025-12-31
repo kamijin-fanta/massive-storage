@@ -261,38 +261,39 @@ func (h *Handler) handleListObjectsV2(w http.ResponseWriter, r *http.Request, bu
 	if mk := query.Get("max-keys"); mk != "" {
 		if parsed, err := strconv.Atoi(mk); err == nil && parsed > 0 {
 			maxKeys = parsed
+			// S3 limits maxKeys to 1000
+			if maxKeys > 1000 {
+				maxKeys = 1000
+			}
 		}
 	}
 	startAfter := query.Get("start-after")
 	continuationToken := query.Get("continuation-token")
 
-	// For now, we'll implement basic listing without pagination
-	objects, err := h.storage.ListObjects(bucket, prefix)
+	// Decode continuation-token if provided (Base64 encoded)
+	// continuation-token takes precedence over start-after
+	if continuationToken != "" {
+		decoded, err := url.QueryUnescape(continuationToken)
+		if err != nil {
+			WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket)
+			return
+		}
+		startAfter = decoded
+	}
+
+	// Call storage layer with optimized pagination
+	objects, isTruncated, err := h.storage.ListObjects(bucket, prefix, startAfter, maxKeys)
 	if err != nil {
 		errCode := ConvertStorageError(err)
 		WriteErrorResponse(w, errCode, "/"+bucket)
 		return
 	}
 
-	// Apply start-after or continuation-token filtering
-	startKey := startAfter
-	if continuationToken != "" {
-		startKey = continuationToken
-	}
-
-	var filteredObjects []storage.ObjectInfo
-	for _, obj := range objects {
-		if startKey != "" && obj.Key <= startKey {
-			continue
-		}
-		filteredObjects = append(filteredObjects, obj)
-	}
-
 	// Handle delimiter (common prefixes)
 	var contents []Contents
 	commonPrefixMap := make(map[string]bool)
 
-	for _, obj := range filteredObjects {
+	for _, obj := range objects {
 		relativeKey := obj.Key
 		if prefix != "" {
 			relativeKey = strings.TrimPrefix(obj.Key, prefix)
@@ -323,14 +324,11 @@ func (h *Handler) handleListObjectsV2(w http.ResponseWriter, r *http.Request, bu
 		commonPrefixes = append(commonPrefixes, CommonPrefix{Prefix: cp})
 	}
 
-	// Limit to maxKeys
-	isTruncated := false
+	// Generate NextContinuationToken if truncated
 	var nextContinuationToken string
-
-	if len(contents) > maxKeys {
-		isTruncated = true
-		nextContinuationToken = contents[maxKeys-1].Key
-		contents = contents[:maxKeys]
+	if isTruncated && len(objects) > 0 {
+		lastKey := objects[len(objects)-1].Key
+		nextContinuationToken = url.QueryEscape(lastKey)
 	}
 
 	result := ListBucketResult{
@@ -341,9 +339,9 @@ func (h *Handler) handleListObjectsV2(w http.ResponseWriter, r *http.Request, bu
 		IsTruncated:           isTruncated,
 		Contents:              contents,
 		KeyCount:              len(contents),
-		ContinuationToken:     continuationToken,
+		ContinuationToken:     query.Get("continuation-token"), // Return original token
 		NextContinuationToken: nextContinuationToken,
-		StartAfter:            startAfter,
+		StartAfter:            query.Get("start-after"), // Return original start-after
 		Delimiter:             delimiter,
 		CommonPrefixes:        commonPrefixes,
 	}
