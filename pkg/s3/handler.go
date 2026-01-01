@@ -669,8 +669,9 @@ func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, bucket
 	// If checksum validation is requested, read body into memory for validation
 	// Note: bodyReader is already set from aws-chunked handling above if applicable
 	if expectedCRC64NVME != "" && !strings.Contains(contentEncoding, "aws-chunked") {
-		// Read body into buffer
-		bodyBytes, err := io.ReadAll(r.Body)
+		// Read body into buffer with size limit (defense in depth)
+		limitedReader := io.LimitReader(r.Body, h.maxObjectSize)
+		bodyBytes, err := io.ReadAll(limitedReader)
 		if err != nil {
 			WriteErrorResponse(w, ErrCodeInternalError, "/"+bucket+"/"+key)
 			return

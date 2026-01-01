@@ -24,6 +24,8 @@ const (
 	timestampFormat     = "20060102T150405Z"
 	shortDateFormat     = "20060102"
 	maxTimeDrift        = 15 * time.Minute
+	// maxBodySizeForSignature limits body size during signature verification to prevent resource exhaustion
+	maxBodySizeForSignature = 10 * 1024 * 1024 // 10MB
 )
 
 // SignatureVerifier handles AWS Signature V4 verification
@@ -213,7 +215,9 @@ func (sv *SignatureVerifier) createCanonicalRequest(r *http.Request, signedHeade
 	if payloadHash == "" {
 		// If not provided, calculate from body
 		if r.Body != nil {
-			bodyBytes, err := io.ReadAll(r.Body)
+			// Limit body reading to prevent resource exhaustion
+			limitedReader := io.LimitReader(r.Body, maxBodySizeForSignature)
+			bodyBytes, err := io.ReadAll(limitedReader)
 			if err != nil {
 				return "", err
 			}
