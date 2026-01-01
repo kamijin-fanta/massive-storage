@@ -5,6 +5,7 @@ go 1.23.0
 toolchain go1.24.11
 
 require (
+	github.com/apple/foundationdb/bindings/go v0.0.0-20251222225505-6e8be999cc59 // indirect
 	github.com/aws/aws-sdk-go-v2 v1.41.0 // indirect
 	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.4 // indirect
 	github.com/aws/aws-sdk-go-v2/config v1.32.6 // indirect

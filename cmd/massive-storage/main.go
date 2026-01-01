@@ -100,13 +100,32 @@ func runServer(c *cli.Context) error {
 	}
 
 	log.Printf("Starting massive-storage S3-compatible server")
-	log.Printf("Data directory: %s", cfg.DataDir)
+	log.Printf("Storage mode: %s", cfg.StorageMode)
 	log.Printf("Listen address: %s", cfg.ListenAddr)
 
-	// Initialize storage
-	store, err := storage.NewLocalFS(cfg.DataDir)
-	if err != nil {
-		return fmt.Errorf("failed to initialize storage: %w", err)
+	// Initialize storage backend based on mode
+	var store storage.Storage
+	if cfg.StorageMode == config.StorageModeDistributed {
+		log.Printf("Using distributed storage:")
+		log.Printf("  - FoundationDB: %s", cfg.FoundationDB.ClusterFile)
+		log.Printf("  - SeaweedFS Master: %s", cfg.SeaweedFS.MasterURL)
+
+		backend, err := storage.NewStorageBackend(cfg)
+		if err != nil {
+			return fmt.Errorf("failed to initialize distributed storage: %w", err)
+		}
+
+		store = storage.NewStorageAdapter(backend)
+	} else {
+		log.Printf("Using local filesystem storage")
+		log.Printf("Data directory: %s", cfg.DataDir)
+
+		backend, err := storage.NewStorageBackend(cfg)
+		if err != nil {
+			return fmt.Errorf("failed to initialize local storage: %w", err)
+		}
+
+		store = storage.NewStorageAdapter(backend)
 	}
 
 	// Create S3 API handler with full configuration

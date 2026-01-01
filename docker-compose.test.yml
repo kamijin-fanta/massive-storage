@@ -1,0 +1,61 @@
+version: '3.8'
+
+services:
+  # FoundationDB for metadata storage
+  foundationdb:
+    image: foundationdb/foundationdb:7.1.27
+    container_name: massive-storage-fdb
+    ports:
+      - "4500:4500"
+    environment:
+      - FDB_NETWORKING_MODE=host
+      - FDB_COORDINATOR=auto
+    volumes:
+      - fdb-data:/var/fdb/data
+      - fdb-logs:/var/fdb/logs
+    healthcheck:
+      test: ["CMD", "fdbcli", "--exec", "status"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # SeaweedFS Master for blob coordination
+  seaweedfs-master:
+    image: chrislusf/seaweedfs:latest
+    container_name: massive-storage-seaweed-master
+    ports:
+      - "9333:9333"
+      - "19333:19333"
+    command: "master -ip=seaweedfs-master -port=9333"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:9333/cluster/status"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # SeaweedFS Volume Server for blob storage
+  seaweedfs-volume:
+    image: chrislusf/seaweedfs:latest
+    container_name: massive-storage-seaweed-volume
+    ports:
+      - "8080:8080"
+      - "18080:18080"
+    command: 'volume -mserver="seaweedfs-master:9333" -port=8080 -ip=seaweedfs-volume -max=100'
+    depends_on:
+      seaweedfs-master:
+        condition: service_healthy
+    volumes:
+      - seaweed-volume-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8080/status"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  fdb-data:
+  fdb-logs:
+  seaweed-volume-data:

@@ -8,9 +8,19 @@ import (
 	"github.com/urfave/cli/v2"
 )
 
+// StorageMode represents the storage backend mode
+type StorageMode string
+
+const (
+	// StorageModeLocal uses local filesystem for both metadata and blob storage
+	StorageModeLocal StorageMode = "local"
+	// StorageModeDistributed uses FoundationDB for metadata and SeaweedFS for blob storage
+	StorageModeDistributed StorageMode = "distributed"
+)
+
 // Config holds the application configuration
 type Config struct {
-	// DataDir is the root directory for storing buckets and objects
+	// DataDir is the root directory for storing buckets and objects (used in local mode)
 	DataDir string
 	// ListenAddr is the address to listen on (e.g., ":8080")
 	ListenAddr string
@@ -22,6 +32,28 @@ type Config struct {
 	EnableAuth bool
 	// MaxObjectSize is the maximum allowed object size in bytes (0 = unlimited)
 	MaxObjectSize int64
+	// StorageMode selects the storage backend (local or distributed)
+	StorageMode StorageMode
+	// FoundationDB configuration (used when StorageMode is distributed)
+	FoundationDB FoundationDBConfig
+	// SeaweedFS configuration (used when StorageMode is distributed)
+	SeaweedFS SeaweedFSConfig
+}
+
+// FoundationDBConfig holds FoundationDB connection settings
+type FoundationDBConfig struct {
+	// ClusterFile is the path to the FDB cluster file
+	ClusterFile string
+	// APIVersion is the FDB API version to use (default: 710)
+	APIVersion int
+}
+
+// SeaweedFSConfig holds SeaweedFS connection settings
+type SeaweedFSConfig struct {
+	// MasterURL is the URL of the SeaweedFS master server (e.g., "http://localhost:9333")
+	MasterURL string
+	// FilerURL is the URL of the SeaweedFS filer server (optional, e.g., "http://localhost:8888")
+	FilerURL string
 }
 
 // LoadConfig loads configuration from file, environment variables, or uses defaults
@@ -187,6 +219,16 @@ func applyDefaults(config *Config) {
 	if config.MaxObjectSize == 0 {
 		config.MaxObjectSize = 5 * 1024 * 1024 * 1024 // 5GB
 	}
+	if config.StorageMode == "" {
+		config.StorageMode = StorageModeLocal
+	}
+	// FoundationDB defaults
+	if config.FoundationDB.APIVersion == 0 {
+		config.FoundationDB.APIVersion = 710
+	}
+	if config.FoundationDB.ClusterFile == "" {
+		config.FoundationDB.ClusterFile = "/etc/foundationdb/fdb.cluster"
+	}
 }
 
 // applyEnvironmentVariables applies environment variable overrides
@@ -212,6 +254,30 @@ func applyEnvironmentVariables(config *Config) {
 		if _, err := fmt.Sscanf(maxSize, "%d", &size); err == nil && size > 0 {
 			config.MaxObjectSize = size
 		}
+	}
+
+	// Storage mode
+	if storageMode := os.Getenv("STORAGE_MODE"); storageMode != "" {
+		config.StorageMode = StorageMode(storageMode)
+	}
+
+	// FoundationDB configuration
+	if fdbCluster := os.Getenv("FDB_CLUSTER_FILE"); fdbCluster != "" {
+		config.FoundationDB.ClusterFile = fdbCluster
+	}
+	if fdbAPIVersion := os.Getenv("FDB_API_VERSION"); fdbAPIVersion != "" {
+		var version int
+		if _, err := fmt.Sscanf(fdbAPIVersion, "%d", &version); err == nil && version > 0 {
+			config.FoundationDB.APIVersion = version
+		}
+	}
+
+	// SeaweedFS configuration
+	if masterURL := os.Getenv("SEAWEEDFS_MASTER_URL"); masterURL != "" {
+		config.SeaweedFS.MasterURL = masterURL
+	}
+	if filerURL := os.Getenv("SEAWEEDFS_FILER_URL"); filerURL != "" {
+		config.SeaweedFS.FilerURL = filerURL
 	}
 
 	// Handle ENABLE_AUTH environment variable
