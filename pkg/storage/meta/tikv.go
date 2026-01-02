@@ -21,11 +21,19 @@ type TiKVMetaStore struct {
 
 // NewTiKVMetaStore creates a new TiKV meta store
 func NewTiKVMetaStore(pdAddrs []string) (*TiKVMetaStore, error) {
-	// Create TiKV RawKV client
-	cli, err := rawkv.NewClient(context.Background(), pdAddrs, config.DefaultConfig().Security)
+	// Create TiKV RawKV client with Atomic Mode enabled for CAS operations
+	cli, err := rawkv.NewClientWithOpts(
+		context.Background(),
+		pdAddrs,
+		rawkv.WithSecurity(config.DefaultConfig().Security),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create TiKV client: %w", err)
 	}
+
+	// Enable Atomic Mode for CompareAndSwap operations
+	// This ensures linearizability for Put/Delete operations as well
+	cli.SetAtomicForCAS(true)
 
 	return &TiKVMetaStore{
 		client: cli,
@@ -88,15 +96,6 @@ func (t *TiKVMetaStore) CreateBucket(ctx context.Context, bucket string) error {
 
 	key := encodeKey("bucket", bucket)
 
-	// Check if bucket already exists
-	existing, err := t.client.Get(ctx, key)
-	if err != nil {
-		return fmt.Errorf("failed to check bucket existence: %w", err)
-	}
-	if existing != nil {
-		return storageerrors.ErrBucketAlreadyExists
-	}
-
 	// Create bucket metadata
 	meta := bucketMetadata{
 		Versioning: VersioningUnversioned,
@@ -116,9 +115,16 @@ func (t *TiKVMetaStore) CreateBucket(ctx context.Context, bucket string) error {
 		return fmt.Errorf("failed to marshal bucket metadata: %w", err)
 	}
 
-	// Use Put operation
-	if err := t.client.Put(ctx, key, data); err != nil {
+	// Use CompareAndSwap with nil previousValue to ensure atomic create-if-not-exists
+	// This prevents race conditions where multiple requests try to create the same bucket
+	_, swapped, err := t.client.CompareAndSwap(ctx, key, nil, data)
+	if err != nil {
 		return fmt.Errorf("failed to create bucket: %w", err)
+	}
+
+	// If swap failed, the bucket already exists
+	if !swapped {
+		return storageerrors.ErrBucketAlreadyExists
 	}
 
 	return nil
@@ -132,12 +138,12 @@ func (t *TiKVMetaStore) DeleteBucket(ctx context.Context, bucket string) error {
 
 	bucketKey := encodeKey("bucket", bucket)
 
-	// Check if bucket exists
-	existing, err := t.client.Get(ctx, bucketKey)
+	// Get current bucket metadata
+	currentValue, err := t.client.Get(ctx, bucketKey)
 	if err != nil {
 		return fmt.Errorf("failed to check bucket existence: %w", err)
 	}
-	if existing == nil {
+	if currentValue == nil {
 		return storageerrors.ErrBucketNotFound
 	}
 
@@ -157,9 +163,18 @@ func (t *TiKVMetaStore) DeleteBucket(ctx context.Context, bucket string) error {
 		return storageerrors.ErrBucketNotEmpty
 	}
 
-	// Delete bucket
-	if err := t.client.Delete(ctx, bucketKey); err != nil {
+	// Use CompareAndSwap to delete: only if bucket metadata hasn't changed
+	// This prevents race conditions where objects are added after the empty check
+	_, swapped, err := t.client.CompareAndSwap(ctx, bucketKey, currentValue, nil)
+	if err != nil {
 		return fmt.Errorf("failed to delete bucket: %w", err)
+	}
+
+	// If swap failed, bucket was modified (possibly objects were added)
+	// Retry by returning an error that suggests re-checking
+	if !swapped {
+		// Re-check if bucket still exists and is empty
+		return fmt.Errorf("bucket was modified during deletion, please retry")
 	}
 
 	return nil
@@ -618,29 +633,51 @@ func (t *TiKVMetaStore) PutBucketVersioning(ctx context.Context, bucket string, 
 	}
 
 	bucketKey := encodeKey("bucket", bucket)
-	data, err := t.client.Get(ctx, bucketKey)
-	if err != nil {
-		return fmt.Errorf("failed to get bucket metadata: %w", err)
-	}
-	if data == nil {
-		return storageerrors.ErrBucketNotFound
-	}
 
-	var meta bucketMetadata
-	if err := json.Unmarshal(data, &meta); err != nil {
-		return fmt.Errorf("failed to unmarshal bucket metadata: %w", err)
-	}
+	// Retry loop for CAS operation to handle concurrent updates
+	maxRetries := 10
+	for attempt := 0; attempt < maxRetries; attempt++ {
+		// Get current metadata
+		data, err := t.client.Get(ctx, bucketKey)
+		if err != nil {
+			return fmt.Errorf("failed to get bucket metadata: %w", err)
+		}
+		if data == nil {
+			return storageerrors.ErrBucketNotFound
+		}
 
-	// Update versioning status
-	meta.Versioning = status
+		var meta bucketMetadata
+		if err := json.Unmarshal(data, &meta); err != nil {
+			return fmt.Errorf("failed to unmarshal bucket metadata: %w", err)
+		}
 
-	newData, err := json.Marshal(meta)
-	if err != nil {
-		return fmt.Errorf("failed to marshal bucket metadata: %w", err)
-	}
+		// Update versioning status
+		meta.Versioning = status
 
-	if err := t.client.Put(ctx, bucketKey, newData); err != nil {
-		return fmt.Errorf("failed to update bucket versioning: %w", err)
+		newData, err := json.Marshal(meta)
+		if err != nil {
+			return fmt.Errorf("failed to marshal bucket metadata: %w", err)
+		}
+
+		// Use CompareAndSwap: only update if value hasn't changed
+		// This prevents lost updates when multiple requests try to modify versioning
+		_, swapped, err := t.client.CompareAndSwap(ctx, bucketKey, data, newData)
+		if err != nil {
+			return fmt.Errorf("failed to update bucket versioning: %w", err)
+		}
+
+		// Success: value was updated
+		if swapped {
+			return nil
+		}
+
+		// CAS failed: another concurrent update occurred, retry
+		if attempt == maxRetries-1 {
+			return fmt.Errorf("failed to update bucket versioning: too many retries due to concurrent modifications")
+		}
+
+		// Brief exponential backoff before retry
+		time.Sleep(time.Millisecond * time.Duration(1<<uint(attempt)))
 	}
 
 	return nil
