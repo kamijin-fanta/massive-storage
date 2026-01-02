@@ -1,13 +1,13 @@
 # Integration Testing Guide
 
-This guide explains how to run integration tests for the massive-storage project with both LocalFS and Distributed (FoundationDB + SeaweedFS) backends.
+This guide explains how to run integration tests for the massive-storage project with both LocalFS and Distributed (TiKV + SeaweedFS) backends.
 
 ## Overview
 
 The integration tests are designed to verify that the S3-compatible API works correctly with different storage backends:
 
 1. **LocalFS Mode**: Uses local filesystem for both metadata and blob storage
-2. **Distributed Mode**: Uses FoundationDB for metadata and SeaweedFS for blob storage
+2. **Distributed Mode**: Uses TiKV for metadata and SeaweedFS for blob storage
 
 ## Prerequisites
 
@@ -19,7 +19,6 @@ The integration tests are designed to verify that the S3-compatible API works co
 ### For Distributed Tests (Optional)
 
 - Docker and Docker Compose
-- FoundationDB client libraries (if running tests outside Docker)
 - At least 4GB of available RAM for Docker containers
 
 ## Running Tests
@@ -44,7 +43,7 @@ make test-integration
 
 This will:
 1. Run LocalFS integration tests
-2. Start FoundationDB and SeaweedFS using Docker Compose
+2. Start TiKV and SeaweedFS using Docker Compose
 3. Run Distributed integration tests
 4. Stop and clean up Docker containers
 
@@ -59,31 +58,19 @@ make up-test-stack
 ```
 
 This starts:
-- FoundationDB on port 4500
+- TiKV PD on port 2379
+- TiKV on port 20160
 - SeaweedFS Master on port 9333
 - SeaweedFS Volume on port 8080
 
-#### Step 2: Setup FoundationDB Cluster File
-
-For tests running on the host (outside Docker), you need to extract the FDB cluster file:
+#### Step 2: Verify TiKV is Running
 
 ```bash
-# Create directory for FDB config
-sudo mkdir -p /etc/foundationdb
+# Check TiKV PD status
+curl http://localhost:2379/pd/api/v1/health
 
-# Copy cluster file from container
-docker cp massive-storage-fdb:/etc/foundationdb/fdb.cluster /tmp/fdb.cluster
-
-# Update the cluster file to use localhost instead of container hostname
-sed 's/foundationdb:4500/127.0.0.1:4500/' /tmp/fdb.cluster | sudo tee /etc/foundationdb/fdb.cluster
-
-# Verify the cluster file
-cat /etc/foundationdb/fdb.cluster
-```
-
-The cluster file should look like:
-```
-docker:docker@127.0.0.1:4500
+# Or check using docker-compose
+docker-compose -f docker-compose.test.yml ps
 ```
 
 #### Step 3: Run Distributed Tests
@@ -96,12 +83,12 @@ Or run specific tests:
 
 ```bash
 # Test basic operations
-FDB_CLUSTER_FILE=/etc/foundationdb/fdb.cluster \
+TIKV_PD_ADDRS=127.0.0.1:2379 \
 SEAWEEDFS_MASTER_URL=http://localhost:9333 \
 go test -v -tags=integration ./pkg/integration -run TestStorageBackends/distributed
 
 # Test multipart upload
-FDB_CLUSTER_FILE=/etc/foundationdb/fdb.cluster \
+TIKV_PD_ADDRS=127.0.0.1:2379 \
 SEAWEEDFS_MASTER_URL=http://localhost:9333 \
 go test -v -tags=integration ./pkg/integration -run TestMultipartUpload/distributed
 ```
@@ -142,26 +129,30 @@ Both backends are tested with the following scenarios:
 
 ## Troubleshooting
 
-### FoundationDB Connection Issues
+### TiKV Connection Issues
 
-If you see errors like "Could not connect to cluster":
+If you see errors like "Could not connect to TiKV":
 
-1. Verify FDB is running:
+1. Verify TiKV and PD are running:
    ```bash
    docker-compose -f docker-compose.test.yml ps
    ```
 
-2. Check the cluster file:
+2. Check PD status:
    ```bash
-   cat /etc/foundationdb/fdb.cluster
+   curl http://localhost:2379/pd/api/v1/health
    ```
 
-3. Test FDB connection from the container:
+3. Verify the PD address is correct:
    ```bash
-   docker exec massive-storage-fdb fdbcli --exec "status"
+   echo $TIKV_PD_ADDRS
    ```
 
-4. Ensure the cluster file on host matches the container configuration
+4. Check container logs:
+   ```bash
+   docker-compose -f docker-compose.test.yml logs tikv-pd
+   docker-compose -f docker-compose.test.yml logs tikv
+   ```
 
 ### SeaweedFS Connection Issues
 
@@ -186,13 +177,13 @@ If you see errors connecting to SeaweedFS:
 
 If distributed tests are skipped with a message like "Skipping distributed test", it means:
 
-1. FoundationDB or SeaweedFS is not accessible
-2. Environment variables are not set correctly
-3. The cluster file is missing or invalid
+1. TiKV or SeaweedFS is not accessible
+2. Environment variables are not set correctly (`TIKV_PD_ADDRS`, `SEAWEEDFS_MASTER_URL`)
 
 Run with verbose output to see the exact error:
 
 ```bash
+TIKV_PD_ADDRS=127.0.0.1:2379 SEAWEEDFS_MASTER_URL=http://localhost:9333 \
 go test -v -tags=integration ./pkg/integration -run TestStorageBackends/distributed
 ```
 
@@ -222,11 +213,6 @@ jobs:
           go-version: '1.21'
       - run: make up-test-stack
       - run: sleep 10  # Wait for services
-      - run: |
-          docker cp massive-storage-fdb:/etc/foundationdb/fdb.cluster /tmp/fdb.cluster
-          sed 's/foundationdb:4500/127.0.0.1:4500/' /tmp/fdb.cluster > /tmp/fdb.cluster.fixed
-          sudo mkdir -p /etc/foundationdb
-          sudo cp /tmp/fdb.cluster.fixed /etc/foundationdb/fdb.cluster
       - run: make test-integration-distributed
       - run: make down-test-stack
         if: always()
@@ -256,8 +242,8 @@ go test -v -tags=integration ./pkg/integration -run TestMultipartUpload
 
 2. Inspect the state manually:
    ```bash
-   # Check FDB status
-   docker exec massive-storage-fdb fdbcli --exec "status"
+   # Check TiKV PD status
+   curl http://localhost:2379/pd/api/v1/health
 
    # Check SeaweedFS volumes
    curl http://localhost:9333/dir/status
@@ -274,7 +260,7 @@ The distributed tests may take longer than LocalFS tests due to:
 
 - Docker container startup time (~10 seconds)
 - Network latency between containers
-- FoundationDB initialization
+- TiKV cluster initialization
 - SeaweedFS volume allocation
 
 Typical execution times:

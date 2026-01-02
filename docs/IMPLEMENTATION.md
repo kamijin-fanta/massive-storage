@@ -1,13 +1,13 @@
 # Cloud-Scale Architecture Implementation
 
-This document describes the implementation of the cloud-scale architecture based on [issues/018-cloud-scale-architecture.md](issues/018-cloud-scale-architecture.md).
+This document describes the implementation of the cloud-scale architecture based on [issues/018-cloud-scale-architecture.md](../issues/018-cloud-scale-architecture.md).
 
 ## Overview
 
 The implementation provides a pluggable storage architecture that supports two modes:
 
 1. **Local Mode**: Uses local filesystem for both metadata and blob storage (default)
-2. **Distributed Mode**: Uses FoundationDB for metadata and SeaweedFS for blob storage
+2. **Distributed Mode**: Uses TiKV for metadata and SeaweedFS for blob storage
 
 ## Architecture
 
@@ -31,9 +31,9 @@ The implementation provides a pluggable storage architecture that supports two m
      │            │
   ┌──┴──┐      ┌──┴──┐
   ▼     ▼      ▼     ▼
-┌───┐ ┌───┐  ┌───┐ ┌────┐
-│FDB│ │FS │  │FS │ │SWFS│
-└───┘ └───┘  └───┘ └────┘
+┌────┐ ┌───┐  ┌───┐ ┌────┐
+│TiKV│ │FS │  │FS │ │SWFS│
+└────┘ └───┘  └───┘ └────┘
 ```
 
 ### Key Interfaces
@@ -79,7 +79,7 @@ Located in `pkg/storage/blob/interface.go`:
   ```
 - Automatic deduplication based on content hash
 
-#### 3. FoundationDB MetaStore (`pkg/storage/meta/fdb.go`)
+#### 3. TiKV MetaStore (`pkg/storage/meta/tikv.go`)
 - Implements key design from the architecture document
 - Key spaces:
   - `("bucket", bucket)`: Bucket metadata
@@ -89,8 +89,9 @@ Located in `pkg/storage/blob/interface.go`:
   - `("mpu", bucket, prefixHash, key, uploadID, [partNumber])`: Multipart upload
   - `("gc", bucket, prefixHash, key, kind, id)`: GC queue
 
-- Uses FNV-1a hash for key distribution (configurable bits)
+- Uses Murmur3 hash for key distribution (configurable bits)
 - Supports versioning and multipart uploads
+- Uses TiKV RawKV API with Compare-And-Swap for atomic operations
 
 #### 4. SeaweedFS BlobStore (`pkg/storage/blob/seaweedfs.go`)
 - Uses SeaweedFS File Server API
@@ -113,8 +114,7 @@ export STORAGE_MODE=local              # "local" or "distributed"
 export DATA_DIR=./data
 
 # Distributed mode settings
-export FDB_CLUSTER_FILE=/etc/foundationdb/fdb.cluster
-export FDB_API_VERSION=710
+export TIKV_PD_ADDRS=127.0.0.1:2379
 export SEAWEEDFS_MASTER_URL=http://localhost:9333
 export SEAWEEDFS_FILER_URL=http://localhost:8888  # optional
 
@@ -137,10 +137,7 @@ export MAX_OBJECT_SIZE=5368709120  # 5GB
   "enableAuth": true,
   "maxObjectSize": 5368709120,
   "storageMode": "local",
-  "foundationDB": {
-    "clusterFile": "/etc/foundationdb/fdb.cluster",
-    "apiVersion": 710
-  },
+  "tikvPdAddrs": "127.0.0.1:2379",
   "seaweedFS": {
     "masterURL": "http://localhost:9333",
     "filerURL": "http://localhost:8888"
@@ -156,22 +153,13 @@ export MAX_OBJECT_SIZE=5368709120  # 5GB
 go build ./cmd/massive-storage
 ```
 
-### Distributed Mode (Requires FoundationDB client library)
+### Distributed Mode
 
-1. Install FoundationDB client library:
-   ```bash
-   # Ubuntu/Debian
-   wget https://github.com/apple/foundationdb/releases/download/7.1.0/foundationdb-clients_7.1.0-1_amd64.deb
-   sudo dpkg -i foundationdb-clients_7.1.0-1_amd64.deb
+No special dependencies required for distributed mode. The TiKV client is a pure Go library.
 
-   # macOS
-   brew install foundationdb
-   ```
-
-2. Build:
-   ```bash
-   go build ./cmd/massive-storage
-   ```
+```bash
+go build ./cmd/massive-storage
+```
 
 ## Running
 
@@ -187,7 +175,7 @@ go build ./cmd/massive-storage
 
 ### Distributed Mode
 
-1. Start FoundationDB cluster (see [FoundationDB documentation](https://apple.github.io/foundationdb/))
+1. Start TiKV cluster with PD (see [TiKV documentation](https://tikv.org/docs/latest/deploy/install/install/))
 
 2. Start SeaweedFS:
    ```bash
@@ -200,16 +188,18 @@ go build ./cmd/massive-storage
 
 3. Start massive-storage:
    ```bash
+   export TIKV_PD_ADDRS=127.0.0.1:2379
+   export SEAWEEDFS_MASTER_URL=http://localhost:9333
    ./massive-storage server \
      --storage-mode=distributed \
      --listen=:8080
    ```
 
-## Key Design Details (FoundationDB)
+## Key Design Details (TiKV)
 
 ### Prefix Hash Calculation
 
-- Uses FNV-1a hash algorithm
+- Uses Murmur3 hash algorithm
 - Configurable bit width (default: 8 bits = 256 shards)
 - Format: lowercase hex (e.g., "p0", "p1", ..., "pff")
 
@@ -279,7 +269,7 @@ make test-integration
 #### Test Infrastructure
 
 For distributed integration tests, Docker Compose is used to set up:
-- FoundationDB 7.1.27
+- TiKV with PD
 - SeaweedFS Master
 - SeaweedFS Volume Server
 
@@ -321,7 +311,7 @@ For detailed instructions, see [INTEGRATION_TEST.md](INTEGRATION_TEST.md).
 
 ### Current Implementation
 
-- ✅ FoundationDB MetaStore: Complete implementation including multipart upload with ver-part manifest
+- ✅ TiKV MetaStore: Complete implementation including multipart upload with ver-part manifest and CAS operations
 - ✅ SeaweedFS BlobStore: Complete implementation
 - ✅ LocalFS adapters: Full implementation with versioning support
 - ✅ Integration tests: Comprehensive tests for both LocalFS and Distributed modes
@@ -333,19 +323,20 @@ For detailed instructions, see [INTEGRATION_TEST.md](INTEGRATION_TEST.md).
 3. **CommonPrefixes optimization** using dedicated index for faster delimiter queries
 4. **Caching layer** for frequently accessed metadata
 5. **Metrics and monitoring** for distributed mode (Prometheus/Grafana)
-6. **Backup and restore** utilities for FoundationDB data
+6. **Backup and restore** utilities for TiKV data
 7. **Migration tool** for moving data from LocalFS to Distributed mode
 8. **Range GET optimization** for multipart objects using ver-part manifest streaming
 9. **Lifecycle policies** for automatic object expiration and storage class transitions
 
 ## Performance Considerations
 
-### FoundationDB
+### TiKV
 
-- Transaction size limit: 10MB
+- Uses RawKV API for high performance
+- Supports Compare-And-Swap for atomic operations
 - Uses streaming for large list operations
-- Snapshot reads for non-conflicting operations
 - Key distribution via prefix hashing
+- Automatic region splitting for balanced load
 
 ### SeaweedFS
 
@@ -364,8 +355,8 @@ For detailed instructions, see [INTEGRATION_TEST.md](INTEGRATION_TEST.md).
 To migrate from local to distributed mode:
 
 1. Export metadata and blobs from local storage
-2. Set up FoundationDB and SeaweedFS
-3. Import metadata to FoundationDB
+2. Set up TiKV cluster (PD + TiKV nodes) and SeaweedFS
+3. Import metadata to TiKV
 4. Upload blobs to SeaweedFS
 5. Update configuration to distributed mode
 6. Restart service
@@ -374,6 +365,6 @@ A migration tool will be provided in a future release.
 
 ## References
 
-- [Design Document](issues/018-cloud-scale-architecture.md)
-- [FoundationDB Documentation](https://apple.github.io/foundationdb/)
+- [Design Document](../issues/018-cloud-scale-architecture.md)
+- [TiKV Documentation](https://tikv.org/docs/latest/)
 - [SeaweedFS Documentation](https://github.com/seaweedfs/seaweedfs)

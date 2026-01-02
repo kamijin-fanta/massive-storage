@@ -19,7 +19,7 @@ A cloud-scale S3-compatible object storage service with pluggable backend archit
 - No external dependencies
 
 ### Distributed Mode
-- **FoundationDB** for metadata (ACID transactions, horizontal scaling)
+- **TiKV** for metadata (distributed KV store, horizontal scaling, ACID transactions)
 - **SeaweedFS** for blob storage (distributed, high-performance)
 - Designed for cloud-scale deployments
 
@@ -79,11 +79,11 @@ make test-unit
 # LocalFS integration tests (no external dependencies)
 make test-integration-local
 
-# Full integration tests (includes FoundationDB + SeaweedFS)
+# Full integration tests (includes TiKV + SeaweedFS)
 make test-integration
 ```
 
-For more details, see [INTEGRATION_TEST.md](INTEGRATION_TEST.md).
+For more details, see [docs/INTEGRATION_TEST.md](docs/INTEGRATION_TEST.md).
 
 ## Configuration
 
@@ -97,7 +97,7 @@ export STORAGE_MODE=local              # "local" or "distributed"
 export DATA_DIR=./data
 
 # Distributed mode (when STORAGE_MODE=distributed)
-export FDB_CLUSTER_FILE=/etc/foundationdb/fdb.cluster
+export TIKV_PD_ADDRS=127.0.0.1:2379
 export SEAWEEDFS_MASTER_URL=http://localhost:9333
 
 # Server settings
@@ -107,7 +107,7 @@ export SECRET_KEY=your-secret-key
 export ENABLE_AUTH=true
 ```
 
-For detailed configuration options, see [IMPLEMENTATION.md](IMPLEMENTATION.md).
+For detailed configuration options, see [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md).
 
 ## Architecture
 
@@ -129,14 +129,14 @@ For detailed configuration options, see [IMPLEMENTATION.md](IMPLEMENTATION.md).
      │            │
   ┌──┴──┐      ┌──┴──┐
   ▼     ▼      ▼     ▼
-┌───┐ ┌───┐  ┌───┐ ┌────┐
-│FDB│ │FS │  │FS │ │SWFS│
-└───┘ └───┘  └───┘ └────┘
+┌────┐ ┌───┐  ┌───┐ ┌────┐
+│TiKV│ │FS │  │FS │ │SWFS│
+└────┘ └───┘  └───┘ └────┘
 ```
 
 For detailed architecture documentation, see:
 - [Design Document](issues/018-cloud-scale-architecture.md)
-- [Implementation Guide](IMPLEMENTATION.md)
+- [Implementation Guide](docs/IMPLEMENTATION.md)
 
 ## Supported Operations
 
@@ -174,10 +174,11 @@ For detailed architecture documentation, see:
 ├── pkg/
 │   ├── s3/                  # S3 API handlers
 │   ├── storage/             # Storage abstraction layer
-│   │   ├── meta/            # Metadata stores (LocalFS, FDB)
+│   │   ├── meta/            # Metadata stores (LocalFS, TiKV)
 │   │   └── blob/            # Blob stores (LocalFS, SeaweedFS)
 │   ├── integration/         # Integration tests
 │   └── config/              # Configuration management
+├── docs/                    # Documentation
 ├── issues/                  # Design documents
 ├── docker-compose.test.yml  # Test infrastructure
 └── Makefile                 # Build and test automation
@@ -202,7 +203,7 @@ For detailed architecture documentation, see:
 - Suitable for: Production, cloud-scale deployments
 - Throughput: Horizontal scaling with SeaweedFS volume servers
 - Scalability: Designed for billions of objects
-- Metadata: FoundationDB with automatic sharding
+- Metadata: TiKV with automatic region splitting and load balancing
 - Blob storage: SeaweedFS with automatic replication
 
 ## License
@@ -211,6 +212,6 @@ MIT License - see LICENSE file for details
 
 ## References
 
-- [FoundationDB](https://apple.github.io/foundationdb/)
+- [TiKV](https://tikv.org/)
 - [SeaweedFS](https://github.com/seaweedfs/seaweedfs)
 - [AWS S3 API Reference](https://docs.aws.amazon.com/AmazonS3/latest/API/)
