@@ -1,61 +1,106 @@
 version: '3.8'
 
 services:
-  # FoundationDB for metadata storage
-  foundationdb:
-    image: foundationdb/foundationdb:7.1.27
-    container_name: massive-storage-fdb
-    ports:
-      - "4500:4500"
-    environment:
-      - FDB_NETWORKING_MODE=host
-      - FDB_COORDINATOR=auto
+  # TiKV PD (Placement Driver) for cluster coordination
+  pd:
+    image: pingcap/pd:latest
+    container_name: massive-storage-pd
+    network_mode: "host"
+    command: >
+      --name=pd
+      --data-dir=/data/pd
+      --client-urls=http://0.0.0.0:2379
+      --peer-urls=http://0.0.0.0:2380
+      --advertise-client-urls=http://127.0.0.1:2379
+      --advertise-peer-urls=http://127.0.0.1:2380
+      --initial-cluster=pd=http://127.0.0.1:2380
+      --log-file=/logs/pd.log
     volumes:
-      - fdb-data:/var/fdb/data
-      - fdb-logs:/var/fdb/logs
-    healthcheck:
-      test: ["CMD", "fdbcli", "--exec", "status"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 30s
+      - pd-data:/data
+      - pd-logs:/logs
+    restart: on-failure
+
+  # TiKV Node 1
+  tikv1:
+    image: pingcap/tikv:latest
+    container_name: massive-storage-tikv1
+    network_mode: "host"
+    command: >
+      --addr=0.0.0.0:20160
+      --advertise-addr=127.0.0.1:20160
+      --data-dir=/data/tikv1
+      --pd=127.0.0.1:2379
+      --log-file=/logs/tikv1.log
+    volumes:
+      - tikv1-data:/data
+      - tikv1-logs:/logs
+    depends_on:
+      - pd
+    restart: on-failure
+
+  # TiKV Node 2
+  tikv2:
+    image: pingcap/tikv:latest
+    container_name: massive-storage-tikv2
+    network_mode: "host"
+    command: >
+      --addr=0.0.0.0:20161
+      --advertise-addr=127.0.0.1:20161
+      --data-dir=/data/tikv2
+      --pd=127.0.0.1:2379
+      --log-file=/logs/tikv2.log
+    volumes:
+      - tikv2-data:/data
+      - tikv2-logs:/logs
+    depends_on:
+      - pd
+    restart: on-failure
+
+  # TiKV Node 3
+  tikv3:
+    image: pingcap/tikv:latest
+    container_name: massive-storage-tikv3
+    network_mode: "host"
+    command: >
+      --addr=0.0.0.0:20162
+      --advertise-addr=127.0.0.1:20162
+      --data-dir=/data/tikv3
+      --pd=127.0.0.1:2379
+      --log-file=/logs/tikv3.log
+    volumes:
+      - tikv3-data:/data
+      - tikv3-logs:/logs
+    depends_on:
+      - pd
+    restart: on-failure
 
   # SeaweedFS Master for blob coordination
   seaweedfs-master:
     image: chrislusf/seaweedfs:latest
     container_name: massive-storage-seaweed-master
-    ports:
-      - "9333:9333"
-      - "19333:19333"
-    command: "master -ip=seaweedfs-master -port=9333"
-    healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://localhost:9333/cluster/status"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 10s
+    network_mode: "host"
+    command: "master -ip=127.0.0.1 -port=9333"
+    restart: on-failure
 
   # SeaweedFS Volume Server for blob storage
   seaweedfs-volume:
     image: chrislusf/seaweedfs:latest
     container_name: massive-storage-seaweed-volume
-    ports:
-      - "8080:8080"
-      - "18080:18080"
-    command: 'volume -mserver="seaweedfs-master:9333" -port=8080 -ip=seaweedfs-volume -max=100'
+    network_mode: "host"
+    command: 'volume -mserver="127.0.0.1:9333" -port=8080 -ip=127.0.0.1 -max=100'
     depends_on:
-      seaweedfs-master:
-        condition: service_healthy
+      - seaweedfs-master
     volumes:
       - seaweed-volume-data:/data
-    healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8080/status"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 10s
+    restart: on-failure
 
 volumes:
-  fdb-data:
-  fdb-logs:
+  pd-data:
+  pd-logs:
+  tikv1-data:
+  tikv1-logs:
+  tikv2-data:
+  tikv2-logs:
+  tikv3-data:
+  tikv3-logs:
   seaweed-volume-data:

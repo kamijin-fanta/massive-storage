@@ -14,7 +14,7 @@ type StorageMode string
 const (
 	// StorageModeLocal uses local filesystem for both metadata and blob storage
 	StorageModeLocal StorageMode = "local"
-	// StorageModeDistributed uses FoundationDB for metadata and SeaweedFS for blob storage
+	// StorageModeDistributed uses TiKV for metadata and SeaweedFS for blob storage
 	StorageModeDistributed StorageMode = "distributed"
 )
 
@@ -34,18 +34,16 @@ type Config struct {
 	MaxObjectSize int64
 	// StorageMode selects the storage backend (local or distributed)
 	StorageMode StorageMode
-	// FoundationDB configuration (used when StorageMode is distributed)
-	FoundationDB FoundationDBConfig
+	// TiKV configuration (used when StorageMode is distributed)
+	TiKV TiKVConfig
 	// SeaweedFS configuration (used when StorageMode is distributed)
 	SeaweedFS SeaweedFSConfig
 }
 
-// FoundationDBConfig holds FoundationDB connection settings
-type FoundationDBConfig struct {
-	// ClusterFile is the path to the FDB cluster file
-	ClusterFile string
-	// APIVersion is the FDB API version to use (default: 710)
-	APIVersion int
+// TiKVConfig holds TiKV connection settings
+type TiKVConfig struct {
+	// PDAddrs is a comma-separated list of PD server addresses (e.g., "127.0.0.1:2379,127.0.0.1:2380")
+	PDAddrs string
 }
 
 // SeaweedFSConfig holds SeaweedFS connection settings
@@ -222,12 +220,9 @@ func applyDefaults(config *Config) {
 	if config.StorageMode == "" {
 		config.StorageMode = StorageModeLocal
 	}
-	// FoundationDB defaults
-	if config.FoundationDB.APIVersion == 0 {
-		config.FoundationDB.APIVersion = 710
-	}
-	if config.FoundationDB.ClusterFile == "" {
-		config.FoundationDB.ClusterFile = "/etc/foundationdb/fdb.cluster"
+	// TiKV defaults
+	if config.TiKV.PDAddrs == "" {
+		config.TiKV.PDAddrs = "127.0.0.1:2379"
 	}
 }
 
@@ -261,15 +256,9 @@ func applyEnvironmentVariables(config *Config) {
 		config.StorageMode = StorageMode(storageMode)
 	}
 
-	// FoundationDB configuration
-	if fdbCluster := os.Getenv("FDB_CLUSTER_FILE"); fdbCluster != "" {
-		config.FoundationDB.ClusterFile = fdbCluster
-	}
-	if fdbAPIVersion := os.Getenv("FDB_API_VERSION"); fdbAPIVersion != "" {
-		var version int
-		if _, err := fmt.Sscanf(fdbAPIVersion, "%d", &version); err == nil && version > 0 {
-			config.FoundationDB.APIVersion = version
-		}
+	// TiKV configuration
+	if tikvPDAddrs := os.Getenv("TIKV_PD_ADDRS"); tikvPDAddrs != "" {
+		config.TiKV.PDAddrs = tikvPDAddrs
 	}
 
 	// SeaweedFS configuration

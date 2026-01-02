@@ -695,6 +695,7 @@ func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, bucket
 
 	metadata := storage.ObjectMetadata{
 		ContentType:    contentType,
+		Size:           contentLength,
 		CustomMetadata: customMetadata,
 	}
 

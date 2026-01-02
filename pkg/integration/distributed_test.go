@@ -35,12 +35,12 @@ const (
 
 // testServerConfig holds test server configuration
 type testServerConfig struct {
-	mode            StorageMode
-	endpoint        string
-	server          *http.Server
-	dataDir         string
-	cleanup         func()
-	fdbClusterFile  string
+	mode             StorageMode
+	endpoint         string
+	server           *http.Server
+	dataDir          string
+	cleanup          func()
+	tikvPDAddrs      string
 	seaweedMasterURL string
 }
 
@@ -75,10 +75,10 @@ func setupTestServerWithMode(t *testing.T, mode StorageMode) *testServerConfig {
 		}
 
 	case StorageModeDistributed:
-		// Use environment variables for FDB and SeaweedFS connection
-		fdbClusterFile := os.Getenv("FDB_CLUSTER_FILE")
-		if fdbClusterFile == "" {
-			fdbClusterFile = "/etc/foundationdb/fdb.cluster"
+		// Use environment variables for TiKV and SeaweedFS connection
+		tikvPDAddrs := os.Getenv("TIKV_PD_ADDRS")
+		if tikvPDAddrs == "" {
+			tikvPDAddrs = "127.0.0.1:2379"
 		}
 
 		seaweedMasterURL := os.Getenv("SEAWEEDFS_MASTER_URL")
@@ -89,9 +89,8 @@ func setupTestServerWithMode(t *testing.T, mode StorageMode) *testServerConfig {
 		// Create Distributed backend
 		cfg := &config.Config{
 			StorageMode: config.StorageModeDistributed,
-			FoundationDB: config.FoundationDBConfig{
-				ClusterFile: fdbClusterFile,
-				APIVersion:  710,
+			TiKV: config.TiKVConfig{
+				PDAddrs: tikvPDAddrs,
 			},
 			SeaweedFS: config.SeaweedFSConfig{
 				MasterURL: seaweedMasterURL,
@@ -101,13 +100,13 @@ func setupTestServerWithMode(t *testing.T, mode StorageMode) *testServerConfig {
 		var err error
 		backend, err = storage.NewStorageBackend(cfg)
 		if err != nil {
-			t.Skipf("Skipping distributed test: %v (ensure FDB and SeaweedFS are running)", err)
+			t.Skipf("Skipping distributed test: %v (ensure TiKV and SeaweedFS are running)", err)
 			return nil
 		}
 
 		cleanup = func() {
 			// No filesystem cleanup needed for distributed mode
-			// FDB and SeaweedFS data cleanup would be handled externally
+			// TiKV and SeaweedFS data cleanup would be handled externally
 		}
 
 	default:

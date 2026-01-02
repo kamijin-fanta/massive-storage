@@ -107,7 +107,7 @@ func runServer(c *cli.Context) error {
 	var store storage.Storage
 	if cfg.StorageMode == config.StorageModeDistributed {
 		log.Printf("Using distributed storage:")
-		log.Printf("  - FoundationDB: %s", cfg.FoundationDB.ClusterFile)
+		log.Printf("  - TiKV PD: %s", cfg.TiKV.PDAddrs)
 		log.Printf("  - SeaweedFS Master: %s", cfg.SeaweedFS.MasterURL)
 
 		backend, err := storage.NewStorageBackend(cfg)
