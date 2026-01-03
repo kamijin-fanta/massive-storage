@@ -89,6 +89,15 @@ type MultipartPartInfo struct {
 	LastModified    time.Time
 }
 
+// ObjectPartInfo represents a part manifest for completed multipart objects.
+// Used for reading multipart objects by streaming parts.
+type ObjectPartInfo struct {
+	BlobLocator BlobLocator
+	ByteOffset  int64 // Byte offset from the start of the object
+	Size        int64
+	PartNumber  int
+}
+
 // MetaStore defines the interface for metadata storage operations
 type MetaStore interface {
 	// Bucket operations
@@ -115,4 +124,11 @@ type MetaStore interface {
 	PutMultipartPart(ctx context.Context, bucket, key, uploadID string, partNumber int, locator BlobLocator, etag string, size int64) error
 	CompleteMultipartUpload(ctx context.Context, bucket, key, uploadID string, parts []CompletedPart) (*VersionInfo, string /*composite etag*/, int64 /*total size*/, error)
 	AbortMultipartUpload(ctx context.Context, bucket, key, uploadID string) ([]BlobLocator, error)
+
+	// GetObjectParts returns parts starting from the given byte offset.
+	// limit: max number of parts to return
+	// Returns:
+	//   - parts: matching parts (up to limit)
+	//   - hasMore: true if more parts exist after these
+	GetObjectParts(ctx context.Context, bucket, key, versionID string, byteOffset int64, limit int) (parts []ObjectPartInfo, hasMore bool, err error)
 }

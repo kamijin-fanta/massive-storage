@@ -912,6 +912,17 @@ func (t *TiKVMetaStore) CompleteMultipartUpload(ctx context.Context, bucket, key
 		return nil, "", 0, fmt.Errorf("failed to unmarshal session: %w", err)
 	}
 
+	// Generate version ID
+	var versionID string
+	if bucketMeta.Versioning == VersioningEnabled {
+		versionID, err = GenerateVersionID()
+		if err != nil {
+			return nil, "", 0, fmt.Errorf("failed to generate version ID: %w", err)
+		}
+	} else {
+		versionID = "null"
+	}
+
 	// Verify all parts exist and collect metadata
 	var totalSize int64
 	var etags []string
@@ -957,7 +968,8 @@ func (t *TiKVMetaStore) CompleteMultipartUpload(ctx context.Context, bucket, key
 		}
 		verPartData, _ := json.Marshal(verPartMeta)
 
-		verPartKey := encodeKey("ver-part", bucket, prefixHash, key, fmt.Sprintf("%d", byteOffset))
+		// Store with versionID and zero-padded offset for sorting
+		verPartKey := encodeKey("ver-part", bucket, prefixHash, key, versionID, fmt.Sprintf("%020d", byteOffset))
 		verPartKeys = append(verPartKeys, verPartKey)
 		verPartValues = append(verPartValues, verPartData)
 
@@ -966,17 +978,6 @@ func (t *TiKVMetaStore) CompleteMultipartUpload(ctx context.Context, bucket, key
 
 	// Generate composite ETag (MD5 of concatenated part ETags + part count)
 	compositeETag := fmt.Sprintf("%s-%d", "multipart-etag", len(parts))
-
-	// Generate version ID
-	var versionID string
-	if bucketMeta.Versioning == VersioningEnabled {
-		versionID, err = GenerateVersionID()
-		if err != nil {
-			return nil, "", 0, fmt.Errorf("failed to generate version ID: %w", err)
-		}
-	} else {
-		versionID = "null"
-	}
 
 	// Get content type from session
 	contentType := "application/octet-stream"
@@ -1121,6 +1122,129 @@ func (t *TiKVMetaStore) AbortMultipartUpload(ctx context.Context, bucket, key, u
 	}
 
 	return blobLocators, nil
+}
+
+// GetObjectParts returns parts starting from the given byte offset.
+func (t *TiKVMetaStore) GetObjectParts(ctx context.Context, bucket, key, versionID string, byteOffset int64, limit int) ([]ObjectPartInfo, bool, error) {
+	if err := validateBucketName(bucket); err != nil {
+		return nil, false, err
+	}
+	if err := validateObjectKey(key); err != nil {
+		return nil, false, err
+	}
+
+	// Get bucket metadata
+	bucketMeta, err := t.getBucketMeta(ctx, bucket)
+	if err != nil {
+		return nil, false, err
+	}
+
+	// Calculate prefix hash
+	prefixHash := calculatePrefixHash(key, int(bucketMeta.HashSettings[0].Bits))
+
+	// If versionID is not specified, get latest from obj metadata
+	targetVersionID := versionID
+	if targetVersionID == "" || targetVersionID == "null" {
+		objKey := encodeKey("obj", bucket, prefixHash, key)
+		objData, err := t.client.Get(ctx, objKey)
+		if err != nil {
+			return nil, false, fmt.Errorf("failed to get object metadata: %w", err)
+		}
+		if objData == nil {
+			return nil, false, storageerrors.ErrObjectNotFound
+		}
+
+		var objMeta map[string]interface{}
+		if err := json.Unmarshal(objData, &objMeta); err != nil {
+			return nil, false, fmt.Errorf("failed to unmarshal object metadata: %w", err)
+		}
+		targetVersionID = objMeta["latestVersionId"].(string)
+	}
+
+	var results []ObjectPartInfo
+	var scanStartKey []byte
+
+	// 1. Find the part that starts at or before byteOffset
+	// We use ReverseScan from [targetVersionID\x00offset+1] down to [targetVersionID\x00]
+	// Range is [endKey, startKey), so ReverseScan(revStartKey, revEndKey, 1)
+	revStartKey := encodeKey("ver-part", bucket, prefixHash, key, targetVersionID, fmt.Sprintf("%020d", byteOffset+1))
+	revEndKey := encodeKey("ver-part", bucket, prefixHash, key, targetVersionID, "")
+
+	revKeys, revValues, err := t.client.ReverseScan(ctx, revStartKey, revEndKey, 1)
+	if err != nil {
+		return nil, false, fmt.Errorf("failed to reverse scan parts: %w", err)
+	}
+
+	if len(revKeys) > 0 {
+		keyParts := decodeKey(revKeys[0])
+		if len(keyParts) >= 6 {
+			var partMeta map[string]interface{}
+			if err := json.Unmarshal(revValues[0], &partMeta); err == nil {
+				var offset int64
+				fmt.Sscanf(keyParts[5], "%d", &offset)
+				size := int64(partMeta["size"].(float64))
+
+				// Check if this part covers byteOffset or if there's a gap
+				if offset+size > byteOffset {
+					results = append(results, ObjectPartInfo{
+						BlobLocator: BlobLocator(partMeta["blobLocator"].(string)),
+						ByteOffset:  offset,
+						Size:        size,
+						PartNumber:  int(partMeta["partNumber"].(float64)),
+					})
+					// Next scan should start from the NEXT key
+					scanStartKey = append(revKeys[0], 0x00)
+				} else {
+					// The part ends before byteOffset
+					scanStartKey = encodeKey("ver-part", bucket, prefixHash, key, targetVersionID, fmt.Sprintf("%020d", byteOffset))
+				}
+			}
+		}
+	} else {
+		// No part found before byteOffset
+		scanStartKey = encodeKey("ver-part", bucket, prefixHash, key, targetVersionID, fmt.Sprintf("%020d", byteOffset))
+	}
+
+	// 2. Scan forward for the rest of the batch
+	forwardLimit := limit - len(results)
+	hasMore := false
+	if forwardLimit >= 0 {
+		endKey := encodeKey("ver-part", bucket, prefixHash, key, targetVersionID+"\x01")
+		keys, values, err := t.client.Scan(ctx, scanStartKey, endKey, forwardLimit+1)
+		if err != nil {
+			return nil, false, fmt.Errorf("failed to scan parts: %w", err)
+		}
+
+		hasMore = len(keys) > forwardLimit
+		if hasMore {
+			keys = keys[:forwardLimit]
+			values = values[:forwardLimit]
+		}
+
+		for i, keyBytes := range keys {
+			keyParts := decodeKey(keyBytes)
+			if len(keyParts) < 6 {
+				continue
+			}
+
+			var partMeta map[string]interface{}
+			if err := json.Unmarshal(values[i], &partMeta); err != nil {
+				continue
+			}
+
+			var offset int64
+			fmt.Sscanf(keyParts[5], "%d", &offset)
+
+			results = append(results, ObjectPartInfo{
+				BlobLocator: BlobLocator(partMeta["blobLocator"].(string)),
+				ByteOffset:  offset,
+				Size:        int64(partMeta["size"].(float64)),
+				PartNumber:  int(partMeta["partNumber"].(float64)),
+			})
+		}
+	}
+
+	return results, hasMore, nil
 }
 
 // Helper function

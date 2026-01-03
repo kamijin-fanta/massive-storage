@@ -1,3 +1,4 @@
+//go:build integration
 // +build integration
 
 package integration
@@ -565,7 +566,7 @@ func runMultipartUploadTest(t *testing.T, ts *testServerConfig) {
 	})
 
 	// Verify uploaded object
-	t.Run("VerifyObject", func(t *testing.T) {
+	t.Run("VerifyObjectMetadata", func(t *testing.T) {
 		resp, err := client.HeadObject(ctx, &s3.HeadObjectInput{
 			Bucket: aws.String(bucketName),
 			Key:    aws.String(objectKey),
@@ -577,6 +578,81 @@ func runMultipartUploadTest(t *testing.T, ts *testServerConfig) {
 		expectedSize := int64(partSize * numParts)
 		if *resp.ContentLength != expectedSize {
 			t.Errorf("Expected size %d, got %d", expectedSize, *resp.ContentLength)
+		}
+	})
+
+	t.Run("VerifyObjectContent", func(t *testing.T) {
+		resp, err := client.GetObject(ctx, &s3.GetObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(objectKey),
+		})
+		if err != nil {
+			t.Fatalf("GetObject failed: %v", err)
+		}
+		defer resp.Body.Close()
+
+		data, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("Failed to read body: %v", err)
+		}
+
+		expectedSize := int64(partSize * numParts)
+		if int64(len(data)) != expectedSize {
+			t.Errorf("Expected size %d, got %d", expectedSize, len(data))
+		}
+
+		// Verify each part's content
+		for partNum := 1; partNum <= numParts; partNum++ {
+			offset := (partNum - 1) * partSize
+			for i := 0; i < partSize; i++ {
+				if data[offset+i] != byte(partNum) {
+					t.Errorf("Data mismatch at %d: expected %d, got %d", offset+i, partNum, data[offset+i])
+					break
+				}
+			}
+		}
+	})
+
+	t.Run("VerifyObjectRangeContent", func(t *testing.T) {
+		// Part 2 middle to Part 3 middle
+		rangeStart := int64(partSize + 1024)
+		rangeEnd := int64(partSize*2 + 1024)
+
+		resp, err := client.GetObject(ctx, &s3.GetObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(objectKey),
+			Range:  aws.String(fmt.Sprintf("bytes=%d-%d", rangeStart, rangeEnd)),
+		})
+		if err != nil {
+			t.Fatalf("GetObject range failed: %v", err)
+		}
+		defer resp.Body.Close()
+
+		data, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("Failed to read body: %v", err)
+		}
+
+		expectedLen := rangeEnd - rangeStart + 1
+		if int64(len(data)) != expectedLen {
+			t.Errorf("Expected size %d, got %d", expectedLen, len(data))
+		}
+
+		// Verify data content
+		// Part 2 portion
+		for i := int64(0); i < int64(partSize)-1024; i++ {
+			if data[i] != 2 {
+				t.Errorf("Data mismatch in Part 2 portion at %d: expected 2, got %d", i, data[i])
+				break
+			}
+		}
+		// Part 3 portion
+		offset := int64(partSize) - 1024
+		for i := int64(0); i <= 1024; i++ {
+			if data[offset+i] != 3 {
+				t.Errorf("Data mismatch in Part 3 portion at %d: expected 3, got %d", offset+i, data[offset+i])
+				break
+			}
 		}
 	})
 

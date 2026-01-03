@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/kamijin-fanta/massive-storage/pkg/config"
 	"github.com/kamijin-fanta/massive-storage/pkg/storage/blob"
@@ -242,9 +243,17 @@ func (a *StorageAdapter) GetObject(bucket, key string, versionID string) (io.Rea
 	}
 
 	// Get blob
-	reader, err := a.blob.Get(ctx, objMeta.BlobLocator)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to retrieve blob: %w", err)
+	var reader io.ReadCloser
+	if strings.HasPrefix(string(objMeta.BlobLocator), "multipart:") {
+		// Multipart object
+		reader = newMultipartBlobReader(ctx, a.meta, a.blob, bucket, key, objMeta.VersionID, 0, objMeta.Size-1)
+	} else {
+		// Normal object
+		var err error
+		reader, err = a.blob.Get(ctx, objMeta.BlobLocator)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to retrieve blob: %w", err)
+		}
 	}
 
 	metadata := &ObjectMetadata{
@@ -271,17 +280,31 @@ func (a *StorageAdapter) GetObjectRange(bucket, key string, versionID string, ra
 	}
 
 	// Get blob range
-	var blobRange *blob.RangeInfo
-	if rangeInfo != nil {
-		blobRange = &blob.RangeInfo{
-			Start: rangeInfo.Start,
-			End:   rangeInfo.End,
+	var reader io.ReadCloser
+	if strings.HasPrefix(string(objMeta.BlobLocator), "multipart:") {
+		// Multipart object
+		start := int64(0)
+		end := objMeta.Size - 1
+		if rangeInfo != nil {
+			start = rangeInfo.Start
+			end = rangeInfo.End
 		}
-	}
+		reader = newMultipartBlobReader(ctx, a.meta, a.blob, bucket, key, objMeta.VersionID, start, end)
+	} else {
+		// Normal object
+		var blobRange *blob.RangeInfo
+		if rangeInfo != nil {
+			blobRange = &blob.RangeInfo{
+				Start: rangeInfo.Start,
+				End:   rangeInfo.End,
+			}
+		}
 
-	reader, err := a.blob.GetRange(ctx, objMeta.BlobLocator, blobRange)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to retrieve blob range: %w", err)
+		var err error
+		reader, err = a.blob.GetRange(ctx, objMeta.BlobLocator, blobRange)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to retrieve blob range: %w", err)
+		}
 	}
 
 	metadata := &ObjectMetadata{

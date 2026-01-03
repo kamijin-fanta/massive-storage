@@ -1108,6 +1108,11 @@ func (m *LocalFSMetaStore) AbortMultipartUpload(ctx context.Context, bucket, key
 	return blobLocators, nil
 }
 
+// GetObjectParts is a stub for LocalFS as it merges parts into a single file during completion.
+func (s *LocalFSMetaStore) GetObjectParts(ctx context.Context, bucket, key, versionID string, byteOffset int64, limit int) ([]ObjectPartInfo, bool, error) {
+	return nil, false, nil
+}
+
 // Helper methods for paths
 
 func (m *LocalFSMetaStore) getVersionPath(bucket, key, versionID string) string {
