@@ -71,16 +71,6 @@
 | Body | deleteMarker | bool | delete marker の有無 | false |
 | Body | createdAt | timestamp | バージョン作成時刻 | 2024-02-01T12:00:00Z |
 
-#### latest
-
-| IN | 名前 | 型 | 説明 | 例 |
-| --- | --- | --- | --- | --- |
-| Key | `"latest"` | 固定値 | キースペースプレフィックス | latest |
-| Key | bucket | string | バケット名 | photos |
-| Key | prefixHash | string | ハッシュ済みプレフィックス | p0 |
-| Key | key | string | オブジェクトキー | 2024/01/img.jpg |
-| Body | latestVersionId | string | 最新の versionId (`"null"` 可) | vA |
-
 #### mpu
 
 | IN | 名前 | 型 | 説明 | 例 |

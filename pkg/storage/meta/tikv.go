@@ -297,9 +297,6 @@ func (t *TiKVMetaStore) PutObject(ctx context.Context, bucket, key string, input
 		return nil, fmt.Errorf("failed to marshal version metadata: %w", err)
 	}
 
-	// Update latest pointer
-	latestData, _ := json.Marshal(map[string]string{"latestVersionId": versionID})
-
 	// Update object summary
 	objMeta := map[string]interface{}{
 		"latestVersionId": versionID,
@@ -314,10 +311,9 @@ func (t *TiKVMetaStore) PutObject(ctx context.Context, bucket, key string, input
 	// Use BatchPut to atomically update all keys
 	keys := [][]byte{
 		encodeKey("ver", bucket, prefixHash, key, versionID),
-		encodeKey("latest", bucket, prefixHash, key),
 		encodeKey("obj", bucket, prefixHash, key),
 	}
-	values := [][]byte{verData, latestData, objData}
+	values := [][]byte{verData, objData}
 
 	// If versioning is enabled, also add to version list
 	if bucketMeta.Versioning == VersioningEnabled {
@@ -356,23 +352,23 @@ func (t *TiKVMetaStore) GetObject(ctx context.Context, bucket, key, versionID st
 	// Calculate prefix hash
 	prefixHash := calculatePrefixHash(key, int(bucketMeta.HashSettings[0].Bits))
 
-	// If versionID is not specified, get latest
+	// If versionID is not specified, get latest from obj metadata
 	targetVersionID := versionID
 	if targetVersionID == "" || targetVersionID == "null" {
-		latestKey := encodeKey("latest", bucket, prefixHash, key)
-		latestData, err := t.client.Get(ctx, latestKey)
+		objKey := encodeKey("obj", bucket, prefixHash, key)
+		objData, err := t.client.Get(ctx, objKey)
 		if err != nil {
-			return nil, fmt.Errorf("failed to get latest version: %w", err)
+			return nil, fmt.Errorf("failed to get object metadata: %w", err)
 		}
-		if latestData == nil {
+		if objData == nil {
 			return nil, storageerrors.ErrObjectNotFound
 		}
 
-		var latest map[string]string
-		if err := json.Unmarshal(latestData, &latest); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal latest: %w", err)
+		var objMeta map[string]interface{}
+		if err := json.Unmarshal(objData, &objMeta); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal object metadata: %w", err)
 		}
-		targetVersionID = latest["latestVersionId"]
+		targetVersionID = objMeta["latestVersionId"].(string)
 	}
 
 	// Get version metadata
@@ -465,8 +461,6 @@ func (t *TiKVMetaStore) DeleteObject(ctx context.Context, bucket, key, versionID
 		}
 		dmData, _ := json.Marshal(dmMeta)
 
-		latestData, _ := json.Marshal(map[string]string{"latestVersionId": deleteMarkerID})
-
 		// Update obj metadata
 		objMeta := map[string]interface{}{
 			"latestVersionId": deleteMarkerID,
@@ -478,10 +472,9 @@ func (t *TiKVMetaStore) DeleteObject(ctx context.Context, bucket, key, versionID
 		// Use BatchPut to atomically update all keys
 		keys := [][]byte{
 			encodeKey("ver", bucket, prefixHash, key, deleteMarkerID),
-			encodeKey("latest", bucket, prefixHash, key),
 			encodeKey("obj", bucket, prefixHash, key),
 		}
-		values := [][]byte{dmData, latestData, objData}
+		values := [][]byte{dmData, objData}
 
 		if err := t.client.BatchPut(ctx, keys, values); err != nil {
 			return nil, fmt.Errorf("failed to create delete marker: %w", err)
@@ -510,7 +503,6 @@ func (t *TiKVMetaStore) DeleteObject(ctx context.Context, bucket, key, versionID
 	// Non-versioned delete
 	keys := [][]byte{
 		encodeKey("ver", bucket, prefixHash, key, "null"),
-		encodeKey("latest", bucket, prefixHash, key),
 		encodeKey("obj", bucket, prefixHash, key),
 	}
 
@@ -1012,9 +1004,6 @@ func (t *TiKVMetaStore) CompleteMultipartUpload(ctx context.Context, bucket, key
 		return nil, "", 0, fmt.Errorf("failed to marshal version metadata: %w", err)
 	}
 
-	// Update latest pointer
-	latestData, _ := json.Marshal(map[string]string{"latestVersionId": versionID})
-
 	// Update object summary
 	objMeta := map[string]interface{}{
 		"latestVersionId": versionID,
@@ -1029,10 +1018,9 @@ func (t *TiKVMetaStore) CompleteMultipartUpload(ctx context.Context, bucket, key
 	// Prepare all keys and values for BatchPut
 	updateKeys := [][]byte{
 		encodeKey("ver", bucket, prefixHash, key, versionID),
-		encodeKey("latest", bucket, prefixHash, key),
 		encodeKey("obj", bucket, prefixHash, key),
 	}
-	updateValues := [][]byte{verData, latestData, objData}
+	updateValues := [][]byte{verData, objData}
 
 	// Add ver-part manifests
 	updateKeys = append(updateKeys, verPartKeys...)

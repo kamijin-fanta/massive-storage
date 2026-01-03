@@ -83,9 +83,8 @@ Located in `pkg/storage/blob/interface.go`:
 - Implements key design from the architecture document
 - Key spaces:
   - `("bucket", bucket)`: Bucket metadata
-  - `("obj", bucket, prefixHash, key)`: Object summary
+  - `("obj", bucket, prefixHash, key)`: Object summary (includes latest version pointer)
   - `("ver", bucket, prefixHash, key, versionID)`: Version metadata
-  - `("latest", bucket, prefixHash, key)`: Latest version pointer
   - `("mpu", bucket, prefixHash, key, uploadID, [partNumber])`: Multipart upload
   - `("gc", bucket, prefixHash, key, kind, id)`: GC queue
 
