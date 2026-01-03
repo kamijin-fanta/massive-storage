@@ -25,4 +25,4 @@ GitHub Actions を使用した CI/CD パイプラインを構築し、
 4. **Release**: タグプッシュでバイナリとイメージをリリース
 
 ## ステータス
-Status: BACKLOG
+Status: IN_PROGRESS

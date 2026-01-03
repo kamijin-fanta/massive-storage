@@ -1,0 +1,54 @@
+name: Integration Tests
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  integration-test-full:
+    name: Full Integration Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Start test infrastructure
+        run: make up-test-stack
+
+      - name: Wait for services to be ready
+        run: |
+          echo "Waiting for TiKV PD..."
+          timeout 60 bash -c 'until curl -f http://127.0.0.1:2379/pd/api/v1/health 2>/dev/null; do sleep 2; done'
+          echo "Waiting for SeaweedFS Master..."
+          timeout 60 bash -c 'until curl -f http://127.0.0.1:9333/cluster/status 2>/dev/null; do sleep 2; done'
+          echo "All services are ready"
+
+      - name: Run all integration tests
+        run: make test-integration
+        env:
+          TIKV_PD_ADDRS: 127.0.0.1:2379
+          SEAWEEDFS_MASTER_URL: http://localhost:9333
+
+      - name: Stop test infrastructure
+        if: always()
+        run: make down-test-stack
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-test-results
+          path: |
+            coverage.out
+            test-results.xml
+          retention-days: 30
