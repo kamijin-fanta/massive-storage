@@ -154,10 +154,20 @@ func (h *Handler) handleBucketOperation(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
+	// Check for GetBucketLocation operation
+	if _, hasLocation := query["location"]; hasLocation {
+		if r.Method == http.MethodGet {
+			h.handleGetBucketLocation(w, r, bucket)
+			return
+		}
+		WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket)
+		return
+	}
+
 	// Check for unsupported query parameters
 	unsupportedParams := []string{
 		"acl", "cors", "website", "logging", "policy",
-		"location", "lifecycle", "replication", "tagging", "requestPayment",
+		"lifecycle", "replication", "tagging", "requestPayment",
 		"analytics", "metrics", "inventory", "encryption", "accelerate",
 		"notification", "object-lock", "intelligent-tiering", "ownership-controls",
 	}
@@ -214,6 +224,36 @@ func (h *Handler) handleHeadBucket(w http.ResponseWriter, r *http.Request, bucke
 	}
 
 	w.WriteHeader(http.StatusOK)
+}
+
+// handleGetBucketLocation handles GET /{bucket}?location
+func (h *Handler) handleGetBucketLocation(w http.ResponseWriter, r *http.Request, bucket string) {
+	exists, err := h.storage.BucketExists(bucket)
+	if err != nil {
+		WriteErrorResponse(w, ErrCodeInternalError, "/"+bucket)
+		return
+	}
+
+	if !exists {
+		WriteErrorResponse(w, ErrCodeNoSuchBucket, "/"+bucket)
+		return
+	}
+
+	// Return default region (us-east-1)
+	type LocationConstraint struct {
+		XMLName  xml.Name `xml:"LocationConstraint"`
+		Location string   `xml:",chardata"`
+		Xmlns    string   `xml:"xmlns,attr"`
+	}
+
+	result := LocationConstraint{
+		Location: "us-east-1",
+		Xmlns:    "http://s3.amazonaws.com/doc/2006-03-01/",
+	}
+
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusOK)
+	xml.NewEncoder(w).Encode(result)
 }
 
 // handleCreateBucket handles PUT /{bucket}

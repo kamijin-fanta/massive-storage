@@ -47,14 +47,14 @@ test-integration-distributed: ## Run integration tests with Distributed backend 
 	go test -v -tags integration ./pkg/integration -run TestMultipartUpload/distributed
 
 up-test-stack: ## Start TiKV and SeaweedFS with Docker Compose for integration testing
-	docker-compose -f docker-compose.test.yml up -d
+	docker compose -f docker-compose.test.yml up -d
 	@echo "Waiting for services to start..."
 	@sleep 5
 	@echo "Checking service health..."
-	@docker-compose -f docker-compose.test.yml ps
+	@docker compose -f docker-compose.test.yml ps
 
 down-test-stack: ## Stop and remove test infrastructure
-	docker-compose -f docker-compose.test.yml down -v
+	docker compose -f docker-compose.test.yml down -v
 
 clean: ## Clean build artifacts and temporary files
 	rm -f massive-storage

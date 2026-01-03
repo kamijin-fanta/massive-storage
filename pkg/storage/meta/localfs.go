@@ -1006,6 +1006,48 @@ func (m *LocalFSMetaStore) CompleteMultipartUpload(ctx context.Context, bucket, 
 	// Calculate composite ETag
 	compositeETag := fmt.Sprintf("%s-%d", partInfos[0].ETag, len(partInfos))
 
+	// Create object metadata
+	objMeta := ObjectMeta{
+		Key:            key,
+		VersionID:      versionID,
+		BlobLocator:    BlobLocator(fmt.Sprintf("multipart:%s", uploadID)),
+		ETag:           compositeETag,
+		Size:           totalSize,
+		ContentType:    session.Metadata.ContentType,
+		CustomMetadata: session.Metadata.CustomMetadata,
+		Checksums:      session.Metadata.Checksums,
+		LastModified:   time.Now().UTC(),
+		IsDeleteMarker: false,
+		IsLatest:       true,
+	}
+
+	// Save metadata
+	metaPath := m.getObjectMetaPath(bucket, key)
+	if err := os.MkdirAll(filepath.Dir(metaPath), 0700); err != nil {
+		return nil, "", 0, fmt.Errorf("failed to create metadata directory: %w", err)
+	}
+
+	data, err := json.Marshal(objMeta)
+	if err != nil {
+		return nil, "", 0, fmt.Errorf("failed to marshal object metadata: %w", err)
+	}
+
+	if err := os.WriteFile(metaPath, data, 0600); err != nil {
+		return nil, "", 0, fmt.Errorf("failed to write object metadata: %w", err)
+	}
+
+	// If versioning is enabled, also save version-specific metadata
+	if versioningStatus == VersioningEnabled {
+		versionPath := m.getVersionPath(bucket, key, versionID)
+		if err := os.MkdirAll(filepath.Dir(versionPath), 0700); err != nil {
+			return nil, "", 0, fmt.Errorf("failed to create version directory: %w", err)
+		}
+
+		if err := os.WriteFile(versionPath, data, 0600); err != nil {
+			return nil, "", 0, fmt.Errorf("failed to write version metadata: %w", err)
+		}
+	}
+
 	// Clean up multipart upload
 	uploadsDir := filepath.Join(m.getBucketPath(bucket), "uploads", uploadID)
 	os.RemoveAll(uploadsDir)

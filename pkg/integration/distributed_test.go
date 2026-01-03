@@ -192,10 +192,62 @@ func runBasicOperationsTests(t *testing.T, ts *testServerConfig) {
 	ctx := context.Background()
 	bucketName := fmt.Sprintf("test-bucket-%s", strings.ToLower(string(ts.mode)))
 
+	// Clean up any existing bucket from previous test runs
+	exists, existsErr := client.BucketExists(ctx, bucketName)
+	if existsErr == nil && exists {
+		t.Logf("Cleaning up existing bucket: %s", bucketName)
+		// Remove all objects (including versions and delete markers)
+		objectsCh := client.ListObjects(ctx, bucketName, minio.ListObjectsOptions{
+			Recursive:    true,
+			WithVersions: true,
+		})
+		objCount := 0
+		for obj := range objectsCh {
+			if obj.Err != nil {
+				t.Logf("Error listing object: %v", obj.Err)
+				continue
+			}
+			t.Logf("Removing object: %s (version: %s)", obj.Key, obj.VersionID)
+			objCount++
+			removeErr := client.RemoveObject(ctx, bucketName, obj.Key, minio.RemoveObjectOptions{
+				VersionID: obj.VersionID,
+			})
+			if removeErr != nil {
+				t.Logf("Error removing object %s: %v", obj.Key, removeErr)
+			}
+		}
+		t.Logf("Removed %d objects", objCount)
+
+		// Abort all incomplete multipart uploads
+		uploadsCh := client.ListIncompleteUploads(ctx, bucketName, "", true)
+		uploadCount := 0
+		for upload := range uploadsCh {
+			if upload.Err != nil {
+				continue
+			}
+			t.Logf("Aborting upload: %s", upload.Key)
+			uploadCount++
+			client.RemoveIncompleteUpload(ctx, bucketName, upload.Key)
+		}
+		t.Logf("Aborted %d uploads", uploadCount)
+
+		// Remove bucket
+		removeErr := client.RemoveBucket(ctx, bucketName)
+		if removeErr != nil {
+			t.Logf("Warning: Failed to remove bucket during cleanup: %v", removeErr)
+			// If cleanup fails, force continue by ignoring bucket exists error
+		}
+	}
+
 	t.Run("CreateBucket", func(t *testing.T) {
 		err := client.MakeBucket(ctx, bucketName, minio.MakeBucketOptions{})
 		if err != nil {
-			t.Fatalf("MakeBucket failed: %v", err)
+			// If bucket already exists from failed cleanup, try to continue
+			if strings.Contains(err.Error(), "already exists") {
+				t.Logf("Bucket already exists, continuing with existing bucket")
+			} else {
+				t.Fatalf("MakeBucket failed: %v", err)
+			}
 		}
 	})
 
@@ -391,13 +443,63 @@ func runMultipartUploadTest(t *testing.T, ts *testServerConfig) {
 	bucketName := fmt.Sprintf("multipart-bucket-%s", strings.ToLower(string(ts.mode)))
 	objectKey := "large-object.bin"
 
+	// Clean up any existing bucket from previous test runs
+	_, headErr := client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(bucketName)})
+	if headErr == nil {
+		t.Logf("Cleaning up existing bucket: %s", bucketName)
+		// Bucket exists, clean it up
+		// List and delete all object versions
+		listVersionsResp, _ := client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
+			Bucket: aws.String(bucketName),
+		})
+		if listVersionsResp != nil {
+			for _, ver := range listVersionsResp.Versions {
+				client.DeleteObject(ctx, &s3.DeleteObjectInput{
+					Bucket:    aws.String(bucketName),
+					Key:       ver.Key,
+					VersionId: ver.VersionId,
+				})
+			}
+			for _, marker := range listVersionsResp.DeleteMarkers {
+				client.DeleteObject(ctx, &s3.DeleteObjectInput{
+					Bucket:    aws.String(bucketName),
+					Key:       marker.Key,
+					VersionId: marker.VersionId,
+				})
+			}
+		}
+		// Abort all incomplete multipart uploads
+		uploadsResp, _ := client.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{
+			Bucket: aws.String(bucketName),
+		})
+		if uploadsResp != nil {
+			for _, upload := range uploadsResp.Uploads {
+				client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
+					Bucket:   aws.String(bucketName),
+					Key:      upload.Key,
+					UploadId: upload.UploadId,
+				})
+			}
+		}
+		// Delete bucket
+		_, deleteErr := client.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: aws.String(bucketName)})
+		if deleteErr != nil {
+			t.Logf("Warning: Failed to delete bucket during cleanup: %v", deleteErr)
+		}
+	}
+
 	// Create bucket
 	t.Run("CreateBucket", func(t *testing.T) {
 		_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{
 			Bucket: aws.String(bucketName),
 		})
 		if err != nil {
-			t.Fatalf("CreateBucket failed: %v", err)
+			// If bucket already exists from failed cleanup, try to continue
+			if strings.Contains(err.Error(), "BucketAlreadyExists") || strings.Contains(err.Error(), "already exists") {
+				t.Logf("Bucket already exists, continuing with existing bucket")
+			} else {
+				t.Fatalf("CreateBucket failed: %v", err)
+			}
 		}
 	})
 
