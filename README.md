@@ -14,11 +14,13 @@ A cloud-scale S3-compatible object storage service with pluggable backend archit
 ## Storage Modes
 
 ### Local Mode (Default)
+
 - Uses local filesystem for metadata and blob storage
 - Perfect for development and small-scale deployments
 - No external dependencies
 
 ### Distributed Mode
+
 - **TiKV** for metadata (distributed KV store, horizontal scaling, ACID transactions)
 - **SeaweedFS** for blob storage (distributed, high-performance)
 - Designed for cloud-scale deployments
@@ -135,12 +137,14 @@ For detailed configuration options, see [docs/IMPLEMENTATION.md](docs/IMPLEMENTA
 ```
 
 For detailed architecture documentation, see:
+
 - [Design Document](issues/018-cloud-scale-architecture.md)
 - [Implementation Guide](docs/IMPLEMENTATION.md)
 
 ## Supported Operations
 
 ### Bucket Operations
+
 - CreateBucket
 - DeleteBucket
 - ListBuckets
@@ -149,6 +153,7 @@ For detailed architecture documentation, see:
 - GetBucketVersioning
 
 ### Object Operations
+
 - PutObject
 - GetObject
 - HeadObject
@@ -158,6 +163,7 @@ For detailed architecture documentation, see:
 - ListObjectVersions
 
 ### Multipart Upload
+
 - CreateMultipartUpload
 - UploadPart
 - CompleteMultipartUpload
@@ -195,20 +201,18 @@ For detailed architecture documentation, see:
 ## Performance
 
 ### LocalFS Mode
+
 - Suitable for: Development, testing, small deployments
 - Throughput: Limited by local disk I/O
 - Scalability: Vertical scaling only
 
 ### Distributed Mode
+
 - Suitable for: Production, cloud-scale deployments
 - Throughput: Horizontal scaling with SeaweedFS volume servers
 - Scalability: Designed for billions of objects
 - Metadata: TiKV with automatic region splitting and load balancing
 - Blob storage: SeaweedFS with automatic replication
-
-## License
-
-MIT License - see LICENSE file for details
 
 ## References
 

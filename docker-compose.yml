@@ -1,0 +1,200 @@
+version: '3.8'
+
+services:
+  # Massive Storage Server - Local Mode (Development)
+  massive-storage-local:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: massive-storage-local
+    ports:
+      - "8080:8080"
+    environment:
+      - STORAGE_MODE=local
+      - DATA_DIR=/data
+      - LISTEN_ADDR=:8080
+      - ENABLE_AUTH=false
+      - ACCESS_KEY=test-access-key
+      - SECRET_KEY=test-secret-key
+      - MAX_OBJECT_SIZE=5368709120
+    volumes:
+      - local-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 5s
+    profiles:
+      - local
+
+  # Massive Storage Server - Distributed Mode (Production)
+  massive-storage:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: massive-storage
+    ports:
+      - "8080:8080"
+    environment:
+      - STORAGE_MODE=distributed
+      - TIKV_PD_ADDRS=pd:2379
+      - SEAWEEDFS_MASTER_URL=http://seaweedfs-master:9333
+      - LISTEN_ADDR=:8080
+      - ENABLE_AUTH=${ENABLE_AUTH:-true}
+      - ACCESS_KEY=${ACCESS_KEY:-your-access-key}
+      - SECRET_KEY=${SECRET_KEY:-your-secret-key}
+      - MAX_OBJECT_SIZE=${MAX_OBJECT_SIZE:-5368709120}
+    depends_on:
+      pd:
+        condition: service_healthy
+      seaweedfs-master:
+        condition: service_started
+      seaweedfs-volume:
+        condition: service_started
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    profiles:
+      - distributed
+
+  # TiKV PD (Placement Driver)
+  pd:
+    image: pingcap/pd:latest
+    container_name: massive-storage-pd
+    ports:
+      - "2379:2379"
+      - "2380:2380"
+    command:
+      - --name=pd
+      - --data-dir=/data/pd
+      - --client-urls=http://0.0.0.0:2379
+      - --peer-urls=http://0.0.0.0:2380
+      - --advertise-client-urls=http://pd:2379
+      - --advertise-peer-urls=http://pd:2380
+      - --initial-cluster=pd=http://pd:2380
+      - --log-file=/logs/pd.log
+    volumes:
+      - pd-data:/data
+      - pd-logs:/logs
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:2379/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    profiles:
+      - distributed
+
+  # TiKV Storage Node 1
+  tikv1:
+    image: pingcap/tikv:latest
+    container_name: massive-storage-tikv1
+    ports:
+      - "20160:20160"
+    command:
+      - --addr=0.0.0.0:20160
+      - --advertise-addr=tikv1:20160
+      - --data-dir=/data/tikv1
+      - --pd=pd:2379
+      - --log-file=/logs/tikv1.log
+    volumes:
+      - tikv1-data:/data
+      - tikv1-logs:/logs
+    depends_on:
+      pd:
+        condition: service_healthy
+    restart: unless-stopped
+    profiles:
+      - distributed
+
+  # TiKV Storage Node 2
+  tikv2:
+    image: pingcap/tikv:latest
+    container_name: massive-storage-tikv2
+    ports:
+      - "20161:20160"
+    command:
+      - --addr=0.0.0.0:20160
+      - --advertise-addr=tikv2:20160
+      - --data-dir=/data/tikv2
+      - --pd=pd:2379
+      - --log-file=/logs/tikv2.log
+    volumes:
+      - tikv2-data:/data
+      - tikv2-logs:/logs
+    depends_on:
+      pd:
+        condition: service_healthy
+    restart: unless-stopped
+    profiles:
+      - distributed
+
+  # TiKV Storage Node 3
+  tikv3:
+    image: pingcap/tikv:latest
+    container_name: massive-storage-tikv3
+    ports:
+      - "20162:20160"
+    command:
+      - --addr=0.0.0.0:20160
+      - --advertise-addr=tikv3:20160
+      - --data-dir=/data/tikv3
+      - --pd=pd:2379
+      - --log-file=/logs/tikv3.log
+    volumes:
+      - tikv3-data:/data
+      - tikv3-logs:/logs
+    depends_on:
+      pd:
+        condition: service_healthy
+    restart: unless-stopped
+    profiles:
+      - distributed
+
+  # SeaweedFS Master Server
+  seaweedfs-master:
+    image: chrislusf/seaweedfs:latest
+    container_name: massive-storage-seaweed-master
+    ports:
+      - "9333:9333"
+    command: "master -ip=seaweedfs-master -port=9333"
+    restart: unless-stopped
+    profiles:
+      - distributed
+
+  # SeaweedFS Volume Server
+  seaweedfs-volume:
+    image: chrislusf/seaweedfs:latest
+    container_name: massive-storage-seaweed-volume
+    ports:
+      - "8081:8080"
+    command: 'volume -mserver="seaweedfs-master:9333" -port=8080 -ip=seaweedfs-volume -max=100'
+    depends_on:
+      - seaweedfs-master
+    volumes:
+      - seaweed-volume-data:/data
+    restart: unless-stopped
+    profiles:
+      - distributed
+
+volumes:
+  # Local mode volumes
+  local-data:
+
+  # Distributed mode volumes
+  pd-data:
+  pd-logs:
+  tikv1-data:
+  tikv1-logs:
+  tikv2-data:
+  tikv2-logs:
+  tikv3-data:
+  tikv3-logs:
+  seaweed-volume-data:

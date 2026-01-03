@@ -33,4 +33,11 @@ Docker を使用した簡単なデプロイを実現します。
 - 開発環境用の設定
 
 ## ステータス
-Status: BACKLOG
+Status: COMPLETED
+
+## 完了内容
+- ✅ Dockerfile の作成（マルチステージビルド、非rootユーザー、ヘルスチェック）
+- ✅ docker-compose.yml の作成（local/distributed プロファイル対応）
+- ✅ .dockerignore の作成
+- ✅ ボリュームマウント、環境変数、ヘルスチェックの設定
+- ✅ マルチアーキテクチャビルド対応（ドキュメント化）
