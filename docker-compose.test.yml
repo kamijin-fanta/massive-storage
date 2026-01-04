@@ -105,7 +105,7 @@ services:
     image: chrislusf/seaweedfs:latest
     container_name: massive-storage-seaweed-volume
     network_mode: "host"
-    command: 'volume -mserver="127.0.0.1:9333" -port=8080 -ip=127.0.0.1 -max=100'
+    command: 'volume -mserver="127.0.0.1:9333" -port=8080 -ip=127.0.0.1 -max=1'
     depends_on:
       - seaweedfs-master
     volumes:
