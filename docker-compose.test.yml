@@ -31,9 +31,15 @@ services:
       --data-dir=/data/tikv1
       --pd=127.0.0.1:2379
       --log-level=debug
+      --config=/etc/tikv/tikv.toml
     volumes:
       - tikv1-data:/data
       - tikv1-logs:/logs
+      - ./tikv-config.toml:/etc/tikv/tikv.toml:ro
+    ulimits:
+      nofile:
+        soft: 1000000
+        hard: 1000000
     depends_on:
       - pd
     restart: on-failure
@@ -49,9 +55,15 @@ services:
       --data-dir=/data/tikv2
       --pd=127.0.0.1:2379
       --log-level=debug
+      --config=/etc/tikv/tikv.toml
     volumes:
       - tikv2-data:/data
       - tikv2-logs:/logs
+      - ./tikv-config.toml:/etc/tikv/tikv.toml:ro
+    ulimits:
+      nofile:
+        soft: 1000000
+        hard: 1000000
     depends_on:
       - pd
     restart: on-failure
@@ -67,9 +79,15 @@ services:
       --data-dir=/data/tikv3
       --pd=127.0.0.1:2379
       --log-level=debug
+      --config=/etc/tikv/tikv.toml
     volumes:
       - tikv3-data:/data
       - tikv3-logs:/logs
+      - ./tikv-config.toml:/etc/tikv/tikv.toml:ro
+    ulimits:
+      nofile:
+        soft: 1000000
+        hard: 1000000
     depends_on:
       - pd
     restart: on-failure

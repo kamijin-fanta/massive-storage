@@ -1,0 +1,22 @@
+# TiKV configuration for CI environment with limited file descriptors
+
+[server]
+# Reduce file descriptor requirements for CI
+max-open-files = 65536
+
+[storage]
+# Reduce background job threads to lower file descriptor usage
+max-background-jobs = 4
+
+[rocksdb]
+# Reduce max open files for RocksDB
+max-open-files = 256
+
+[raftdb]
+# Reduce max open files for Raft DB
+max-open-files = 128
+
+[raftstore]
+# Reduce raft threads
+store-pool-size = 1
+apply-pool-size = 1
