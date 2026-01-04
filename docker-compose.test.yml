@@ -30,7 +30,7 @@ services:
       --advertise-addr=127.0.0.1:20160
       --data-dir=/data/tikv1
       --pd=127.0.0.1:2379
-      --log-file=/logs/tikv1.log
+      --log-level=debug
     volumes:
       - tikv1-data:/data
       - tikv1-logs:/logs
@@ -48,7 +48,7 @@ services:
       --advertise-addr=127.0.0.1:20161
       --data-dir=/data/tikv2
       --pd=127.0.0.1:2379
-      --log-file=/logs/tikv2.log
+      --log-level=debug
     volumes:
       - tikv2-data:/data
       - tikv2-logs:/logs
@@ -66,7 +66,7 @@ services:
       --advertise-addr=127.0.0.1:20162
       --data-dir=/data/tikv3
       --pd=127.0.0.1:2379
-      --log-file=/logs/tikv3.log
+      --log-level=debug
     volumes:
       - tikv3-data:/data
       - tikv3-logs:/logs

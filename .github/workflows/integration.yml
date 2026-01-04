@@ -46,8 +46,20 @@ jobs:
           echo "==== Docker Compose Service Status ===="
           docker compose -f docker-compose.test.yml ps
           echo ""
-          echo "==== Docker Compose Logs ===="
-          docker compose -f docker-compose.test.yml logs --tail=5000
+          echo "==== TiKV1 Logs ===="
+          docker compose -f docker-compose.test.yml logs tikv1 || echo "Failed to get tikv1 logs"
+          echo ""
+          echo "==== TiKV2 Logs ===="
+          docker compose -f docker-compose.test.yml logs tikv2 || echo "Failed to get tikv2 logs"
+          echo ""
+          echo "==== TiKV3 Logs ===="
+          docker compose -f docker-compose.test.yml logs tikv3 || echo "Failed to get tikv3 logs"
+          echo ""
+          echo "==== PD Logs ===="
+          docker compose -f docker-compose.test.yml logs pd --tail=100 || echo "Failed to get PD logs"
+          echo ""
+          echo "==== SeaweedFS Master Logs ===="
+          docker compose -f docker-compose.test.yml logs seaweedfs-master --tail=100 || echo "Failed to get SeaweedFS logs"
 
       - name: Stop test infrastructure
         if: always()
