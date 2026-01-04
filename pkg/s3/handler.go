@@ -426,23 +426,23 @@ func (h *Handler) handleObjectOperation(w http.ResponseWriter, r *http.Request, 
 			}
 			WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket+"/"+key)
 			return
-		} else {
-			// Operations without partNumber
-			switch r.Method {
-			case http.MethodGet:
-				// ListParts operation
-				h.handleListParts(w, r, bucket, key, uploadID)
-				return
-			case http.MethodPost:
-				h.handleCompleteMultipartUpload(w, r, bucket, key, uploadID)
-				return
-			case http.MethodDelete:
-				h.handleAbortMultipartUpload(w, r, bucket, key, uploadID)
-				return
-			default:
-				WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket+"/"+key)
-				return
-			}
+		}
+
+		// Operations without partNumber
+		switch r.Method {
+		case http.MethodGet:
+			// ListParts operation
+			h.handleListParts(w, r, bucket, key, uploadID)
+			return
+		case http.MethodPost:
+			h.handleCompleteMultipartUpload(w, r, bucket, key, uploadID)
+			return
+		case http.MethodDelete:
+			h.handleAbortMultipartUpload(w, r, bucket, key, uploadID)
+			return
+		default:
+			WriteErrorResponse(w, ErrCodeInvalidArgument, "/"+bucket+"/"+key)
+			return
 		}
 	}
 
@@ -633,7 +633,7 @@ func (h *Handler) handleGetObject(w http.ResponseWriter, r *http.Request, bucket
 		w.WriteHeader(http.StatusOK)
 	}
 
-	io.Copy(w, reader)
+	_, _ = io.Copy(w, reader) //nolint:errcheck // Error ignored - headers already sent, cannot report error to client
 }
 
 // handlePutObject handles PUT /{bucket}/{key}
@@ -647,7 +647,7 @@ func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, bucket
 	// Handle aws-chunked encoding
 	var bodyReader io.Reader = r.Body
 	var trailers map[string]string
-	var decodedContentLength int64 = r.ContentLength
+	decodedContentLength := r.ContentLength
 
 	contentEncoding := r.Header.Get("Content-Encoding")
 	if strings.Contains(contentEncoding, "aws-chunked") {
@@ -755,7 +755,7 @@ func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, bucket
 			if trailerCRC64 := trailers["x-amz-checksum-crc64nvme"]; trailerCRC64 != "" {
 				if objMeta.Checksums.CRC64NVME != trailerCRC64 {
 					// Checksum mismatch - delete the object and return error
-					h.storage.DeleteObject(bucket, key, objInfo.VersionID)
+					_, _ = h.storage.DeleteObject(bucket, key, objInfo.VersionID) //nolint:errcheck // Best effort cleanup
 					WriteErrorResponse(w, ErrCodeInvalidDigest, "/"+bucket+"/"+key)
 					return
 				}
@@ -926,7 +926,7 @@ func (h *Handler) handleAuthError(w http.ResponseWriter, r *http.Request, err er
 	case strings.Contains(errMsg, "request time too skewed"):
 		errCode = ErrCodeRequestTimeTooSkewed
 	case strings.Contains(errMsg, "invalid access key"),
-	     strings.Contains(errMsg, "signature does not match"):
+		strings.Contains(errMsg, "signature does not match"):
 		// Don't distinguish between invalid key and invalid signature
 		// to prevent information leakage about valid access keys
 		errCode = ErrCodeSignatureDoesNotMatch
@@ -996,7 +996,7 @@ func (h *Handler) handleUploadPart(w http.ResponseWriter, r *http.Request, bucke
 	// Handle aws-chunked encoding
 	var reader io.Reader = r.Body
 	var trailers map[string]string
-	var decodedContentLength int64 = r.ContentLength
+	decodedContentLength := r.ContentLength
 
 	contentEncoding := r.Header.Get("Content-Encoding")
 	if strings.Contains(contentEncoding, "aws-chunked") {
@@ -1465,12 +1465,12 @@ func (h *Handler) handleListObjectVersions(w http.ResponseWriter, r *http.Reques
 
 	// Build response
 	result := ListVersionsResult{
-		Xmlns:       "http://s3.amazonaws.com/doc/2006-03-01/",
-		Name:        bucket,
-		Prefix:      prefix,
-		MaxKeys:     maxKeys,
-		IsTruncated: isTruncated,
-		KeyMarker:   keyMarker,
+		Xmlns:           "http://s3.amazonaws.com/doc/2006-03-01/",
+		Name:            bucket,
+		Prefix:          prefix,
+		MaxKeys:         maxKeys,
+		IsTruncated:     isTruncated,
+		KeyMarker:       keyMarker,
 		VersionIdMarker: versionIDMarker,
 	}
 

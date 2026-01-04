@@ -1,4 +1,4 @@
-.PHONY: help build test test-unit test-integration test-integration-local test-integration-distributed test-integration-ci up-test-stack down-test-stack clean
+.PHONY: help build test test-unit test-integration test-integration-local test-integration-distributed test-integration-ci up-test-stack down-test-stack clean lint
 
 help: ## Display this help message
 	@echo "Available targets:"
@@ -79,3 +79,6 @@ run: build ## Build and run the server locally
 
 run-dev: ## Run the server in development mode (no auth, local storage)
 	go run ./cmd/massive-storage --data-dir ./data --listen :8080
+
+lint: ## Run golangci-lint (same as CI)
+	go run github.com/golangci/golangci-lint/cmd/golangci-lint@v1.64.8 run --timeout=5m

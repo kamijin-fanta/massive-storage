@@ -9,8 +9,8 @@ import (
 type ChecksumAlgorithm string
 
 const (
-	ChecksumAlgorithmMD5        ChecksumAlgorithm = "MD5"
-	ChecksumAlgorithmCRC64NVME  ChecksumAlgorithm = "CRC64NVME"
+	ChecksumAlgorithmMD5       ChecksumAlgorithm = "MD5"
+	ChecksumAlgorithmCRC64NVME ChecksumAlgorithm = "CRC64NVME"
 )
 
 // Checksums holds multiple checksum values for an object

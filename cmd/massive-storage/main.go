@@ -22,8 +22,8 @@ var (
 
 func main() {
 	app := &cli.App{
-		Name:  "massive-storage",
-		Usage: "S3-compatible object storage server",
+		Name:    "massive-storage",
+		Usage:   "S3-compatible object storage server",
 		Version: fmt.Sprintf("%s (commit: %s, built: %s)", Version, GitCommit, BuildDate),
 		Commands: []*cli.Command{
 			serverCommand(),

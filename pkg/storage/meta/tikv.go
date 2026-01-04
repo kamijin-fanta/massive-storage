@@ -306,7 +306,10 @@ func (t *TiKVMetaStore) PutObject(ctx context.Context, bucket, key string, input
 		"deleteMarker":    false,
 		"modTime":         time.Now().UTC().Format(time.RFC3339),
 	}
-	objData, _ := json.Marshal(objMeta)
+	objData, err := json.Marshal(objMeta)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal object metadata: %w", err)
+	}
 
 	// Use BatchPut to atomically update all keys
 	keys := [][]byte{
@@ -318,7 +321,10 @@ func (t *TiKVMetaStore) PutObject(ctx context.Context, bucket, key string, input
 	// If versioning is enabled, also add to version list
 	if bucketMeta.Versioning == VersioningEnabled {
 		versionSortKey := fmt.Sprintf("%s#%s", time.Now().UTC().Format("20060102T150405Z"), versionID)
-		verListData, _ := json.Marshal(map[string]string{"versionId": versionID})
+		verListData, err := json.Marshal(map[string]string{"versionId": versionID})
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal version list data: %w", err)
+		}
 		keys = append(keys, encodeKey("ver-list", bucket, prefixHash, key, versionSortKey))
 		values = append(values, verListData)
 	}
@@ -368,7 +374,11 @@ func (t *TiKVMetaStore) GetObject(ctx context.Context, bucket, key, versionID st
 		if err := json.Unmarshal(objData, &objMeta); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal object metadata: %w", err)
 		}
-		targetVersionID = objMeta["latestVersionId"].(string)
+		latestVer, ok := objMeta["latestVersionId"].(string)
+		if !ok {
+			return nil, fmt.Errorf("invalid latestVersionId in object metadata")
+		}
+		targetVersionID = latestVer
 	}
 
 	// Get version metadata
@@ -392,12 +402,25 @@ func (t *TiKVMetaStore) GetObject(ctx context.Context, bucket, key, versionID st
 	}
 
 	// Parse metadata
+	blobLoc, ok := verMeta["blobLocator"].(string)
+	if !ok {
+		return nil, fmt.Errorf("invalid blobLocator in version metadata")
+	}
+	etag, ok := verMeta["etag"].(string)
+	if !ok {
+		return nil, fmt.Errorf("invalid etag in version metadata")
+	}
+	sizeFloat, ok := verMeta["size"].(float64)
+	if !ok {
+		return nil, fmt.Errorf("invalid size in version metadata")
+	}
+
 	objMeta := &ObjectMeta{
 		Key:            key,
 		VersionID:      targetVersionID,
-		BlobLocator:    BlobLocator(verMeta["blobLocator"].(string)),
-		ETag:           verMeta["etag"].(string),
-		Size:           int64(verMeta["size"].(float64)),
+		BlobLocator:    BlobLocator(blobLoc),
+		ETag:           etag,
+		Size:           int64(sizeFloat),
 		IsDeleteMarker: false,
 		IsLatest:       targetVersionID == versionID || versionID == "",
 	}
@@ -459,7 +482,10 @@ func (t *TiKVMetaStore) DeleteObject(ctx context.Context, bucket, key, versionID
 			"deleteMarker": true,
 			"createdAt":    time.Now().UTC().Format(time.RFC3339),
 		}
-		dmData, _ := json.Marshal(dmMeta)
+		dmData, err := json.Marshal(dmMeta)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal delete marker metadata: %w", err)
+		}
 
 		// Update obj metadata
 		objMeta := map[string]interface{}{
@@ -467,7 +493,10 @@ func (t *TiKVMetaStore) DeleteObject(ctx context.Context, bucket, key, versionID
 			"deleteMarker":    true,
 			"modTime":         time.Now().UTC().Format(time.RFC3339),
 		}
-		objData, _ := json.Marshal(objMeta)
+		objData, err := json.Marshal(objMeta)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal object metadata: %w", err)
+		}
 
 		// Use BatchPut to atomically update all keys
 		keys := [][]byte{
@@ -578,11 +607,24 @@ func (t *TiKVMetaStore) ListObjectsV2(ctx context.Context, bucket string, opts L
 			continue
 		}
 
+		versionID, ok := objMeta["latestVersionId"].(string)
+		if !ok {
+			continue
+		}
+		etag, ok := objMeta["etag"].(string)
+		if !ok {
+			continue
+		}
+		sizeFloat, ok := objMeta["size"].(float64)
+		if !ok {
+			continue
+		}
+
 		obj := ObjectMeta{
 			Key:       objectKey,
-			VersionID: objMeta["latestVersionId"].(string),
-			ETag:      objMeta["etag"].(string),
-			Size:      int64(objMeta["size"].(float64)),
+			VersionID: versionID,
+			ETag:      etag,
+			Size:      int64(sizeFloat),
 			IsLatest:  true,
 		}
 
@@ -791,7 +833,9 @@ func (t *TiKVMetaStore) ListMultipartParts(ctx context.Context, bucket, key, upl
 		}
 
 		partNumber := 0
-		fmt.Sscanf(keyParts[5], "%d", &partNumber)
+		if _, err := fmt.Sscanf(keyParts[5], "%d", &partNumber); err != nil {
+			continue
+		}
 
 		// Apply partNumberMarker filter
 		if partNumber <= partNumberMarker {
@@ -803,11 +847,24 @@ func (t *TiKVMetaStore) ListMultipartParts(ctx context.Context, bucket, key, upl
 			continue
 		}
 
+		blobLoc, ok := partMeta["blobLocator"].(string)
+		if !ok {
+			continue
+		}
+		etag, ok := partMeta["etag"].(string)
+		if !ok {
+			continue
+		}
+		sizeFloat, ok := partMeta["size"].(float64)
+		if !ok {
+			continue
+		}
+
 		part := MultipartPartInfo{
 			PartNumber:  partNumber,
-			BlobLocator: BlobLocator(partMeta["blobLocator"].(string)),
-			ETag:        partMeta["etag"].(string),
-			Size:        int64(partMeta["size"].(float64)),
+			BlobLocator: BlobLocator(blobLoc),
+			ETag:        etag,
+			Size:        int64(sizeFloat),
 		}
 
 		if lastModStr, ok := partMeta["lastModified"].(string); ok {
@@ -948,13 +1005,21 @@ func (t *TiKVMetaStore) CompleteMultipartUpload(ctx context.Context, bucket, key
 		}
 
 		// Verify ETag matches
-		if partMeta["etag"].(string) != part.ETag {
+		partETag, ok := partMeta["etag"].(string)
+		if !ok {
+			return nil, "", 0, fmt.Errorf("invalid etag for part %d", part.PartNumber)
+		}
+		if partETag != part.ETag {
 			return nil, "", 0, fmt.Errorf("etag mismatch for part %d", part.PartNumber)
 		}
 
-		partSize := int64(partMeta["size"].(float64))
+		sizeFloat, ok := partMeta["size"].(float64)
+		if !ok {
+			return nil, "", 0, fmt.Errorf("invalid size for part %d", part.PartNumber)
+		}
+		partSize := int64(sizeFloat)
 		totalSize += partSize
-		etags = append(etags, part.ETag)
+		etags = append(etags, part.ETag) //nolint:staticcheck // SA4010: etags may be used in the future for composite ETag
 
 		// Collect part keys for deletion
 		partKeys = append(partKeys, partKey)
@@ -966,7 +1031,10 @@ func (t *TiKVMetaStore) CompleteMultipartUpload(ctx context.Context, bucket, key
 			"size":        partSize,
 			"etag":        partMeta["etag"],
 		}
-		verPartData, _ := json.Marshal(verPartMeta)
+		verPartData, err := json.Marshal(verPartMeta)
+		if err != nil {
+			return nil, "", 0, fmt.Errorf("failed to marshal ver-part metadata: %w", err)
+		}
 
 		// Store with versionID and zero-padded offset for sorting
 		verPartKey := encodeKey("ver-part", bucket, prefixHash, key, versionID, fmt.Sprintf("%020d", byteOffset))
@@ -1014,7 +1082,10 @@ func (t *TiKVMetaStore) CompleteMultipartUpload(ctx context.Context, bucket, key
 		"deleteMarker":    false,
 		"modTime":         time.Now().UTC().Format(time.RFC3339),
 	}
-	objData, _ := json.Marshal(objMeta)
+	objData, err := json.Marshal(objMeta)
+	if err != nil {
+		return nil, "", 0, fmt.Errorf("failed to marshal object metadata: %w", err)
+	}
 
 	// Prepare all keys and values for BatchPut
 	updateKeys := [][]byte{
@@ -1030,7 +1101,10 @@ func (t *TiKVMetaStore) CompleteMultipartUpload(ctx context.Context, bucket, key
 	// If versioning is enabled, add to version list
 	if bucketMeta.Versioning == VersioningEnabled {
 		versionSortKey := fmt.Sprintf("%s#%s", time.Now().UTC().Format("20060102T150405Z"), versionID)
-		verListData, _ := json.Marshal(map[string]string{"versionId": versionID})
+		verListData, err := json.Marshal(map[string]string{"versionId": versionID})
+		if err != nil {
+			return nil, "", 0, fmt.Errorf("failed to marshal version list data: %w", err)
+		}
 		updateKeys = append(updateKeys, encodeKey("ver-list", bucket, prefixHash, key, versionSortKey))
 		updateValues = append(updateValues, verListData)
 	}
@@ -1042,7 +1116,7 @@ func (t *TiKVMetaStore) CompleteMultipartUpload(ctx context.Context, bucket, key
 
 	// Delete parts and session
 	deleteKeys := append(partKeys, sessionKey)
-	if err := t.client.BatchDelete(ctx, deleteKeys); err != nil {
+	if err := t.client.BatchDelete(ctx, deleteKeys); err != nil { //nolint:staticcheck // SA9003: best effort cleanup, error intentionally ignored
 		// Log error but don't fail the operation
 		// TODO: add to GC queue
 	}
@@ -1158,7 +1232,11 @@ func (t *TiKVMetaStore) GetObjectParts(ctx context.Context, bucket, key, version
 		if err := json.Unmarshal(objData, &objMeta); err != nil {
 			return nil, false, fmt.Errorf("failed to unmarshal object metadata: %w", err)
 		}
-		targetVersionID = objMeta["latestVersionId"].(string)
+		latestVer, ok := objMeta["latestVersionId"].(string)
+		if !ok {
+			return nil, false, fmt.Errorf("invalid latestVersionId in object metadata")
+		}
+		targetVersionID = latestVer
 	}
 
 	var results []ObjectPartInfo
@@ -1181,21 +1259,36 @@ func (t *TiKVMetaStore) GetObjectParts(ctx context.Context, bucket, key, version
 			var partMeta map[string]interface{}
 			if err := json.Unmarshal(revValues[0], &partMeta); err == nil {
 				var offset int64
-				fmt.Sscanf(keyParts[5], "%d", &offset)
-				size := int64(partMeta["size"].(float64))
+				if _, err := fmt.Sscanf(keyParts[5], "%d", &offset); err != nil {
+					return nil, false, fmt.Errorf("failed to parse offset: %w", err)
+				}
+				sizeFloat, ok := partMeta["size"].(float64)
+				if ok {
+					size := int64(sizeFloat)
 
-				// Check if this part covers byteOffset or if there's a gap
-				if offset+size > byteOffset {
-					results = append(results, ObjectPartInfo{
-						BlobLocator: BlobLocator(partMeta["blobLocator"].(string)),
-						ByteOffset:  offset,
-						Size:        size,
-						PartNumber:  int(partMeta["partNumber"].(float64)),
-					})
-					// Next scan should start from the NEXT key
-					scanStartKey = append(revKeys[0], 0x00)
+					// Check if this part covers byteOffset or if there's a gap
+					if offset+size > byteOffset {
+						blobLocator, ok := partMeta["blobLocator"].(string)
+						partNumber, ok2 := partMeta["partNumber"].(float64)
+						if ok && ok2 {
+							results = append(results, ObjectPartInfo{
+								BlobLocator: BlobLocator(blobLocator),
+								ByteOffset:  offset,
+								Size:        size,
+								PartNumber:  int(partNumber),
+							})
+							// Next scan should start from the NEXT key
+							scanStartKey = append(revKeys[0], 0x00)
+						} else {
+							// Type assertion failed, fall through to default scan start
+							scanStartKey = encodeKey("ver-part", bucket, prefixHash, key, targetVersionID, fmt.Sprintf("%020d", byteOffset))
+						}
+					} else {
+						// The part ends before byteOffset
+						scanStartKey = encodeKey("ver-part", bucket, prefixHash, key, targetVersionID, fmt.Sprintf("%020d", byteOffset))
+					}
 				} else {
-					// The part ends before byteOffset
+					// Type assertion failed, fall through to default scan start
 					scanStartKey = encodeKey("ver-part", bucket, prefixHash, key, targetVersionID, fmt.Sprintf("%020d", byteOffset))
 				}
 			}
@@ -1233,24 +1326,31 @@ func (t *TiKVMetaStore) GetObjectParts(ctx context.Context, bucket, key, version
 			}
 
 			var offset int64
-			fmt.Sscanf(keyParts[5], "%d", &offset)
+			if _, err := fmt.Sscanf(keyParts[5], "%d", &offset); err != nil {
+				continue
+			}
+
+			blobLocator, ok := partMeta["blobLocator"].(string)
+			if !ok {
+				continue
+			}
+			sizeFloat, ok := partMeta["size"].(float64)
+			if !ok {
+				continue
+			}
+			partNumber, ok := partMeta["partNumber"].(float64)
+			if !ok {
+				continue
+			}
 
 			results = append(results, ObjectPartInfo{
-				BlobLocator: BlobLocator(partMeta["blobLocator"].(string)),
+				BlobLocator: BlobLocator(blobLocator),
 				ByteOffset:  offset,
-				Size:        int64(partMeta["size"].(float64)),
-				PartNumber:  int(partMeta["partNumber"].(float64)),
+				Size:        int64(sizeFloat),
+				PartNumber:  int(partNumber),
 			})
 		}
 	}
 
 	return results, hasMore, nil
-}
-
-// Helper function
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

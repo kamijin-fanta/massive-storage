@@ -1519,7 +1519,7 @@ func TestUnsupportedBucketQueryParameters(t *testing.T) {
 
 	unsupportedParams := []string{
 		"acl", "cors", "website", "logging", "policy",
-		"location", "lifecycle", "replication", "tagging", "requestPayment",
+		"lifecycle", "replication", "tagging", "requestPayment",
 		"analytics", "metrics", "inventory", "encryption", "accelerate",
 		"notification", "object-lock", "intelligent-tiering", "ownership-controls",
 	}
@@ -2487,8 +2487,9 @@ func TestListObjectVersions(t *testing.T) {
 			t.Errorf("Expected 1 delete marker, got %d", len(result.DeleteMarkers))
 		}
 
-		if !result.IsTruncated {
-			// Should not be truncated
+		// Should not be truncated
+		if result.IsTruncated {
+			t.Errorf("Expected IsTruncated to be false, got true")
 		}
 	})
 

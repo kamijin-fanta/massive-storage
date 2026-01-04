@@ -231,7 +231,7 @@ func (sv *SignatureVerifier) createCanonicalRequest(r *http.Request, signedHeade
 			hasher := sha256.New()
 			payloadHash = hex.EncodeToString(hasher.Sum(nil))
 		}
-	} else if payloadHash == "UNSIGNED-PAYLOAD" {
+	} else if payloadHash == "UNSIGNED-PAYLOAD" { //nolint:staticcheck // SA9003: intentionally empty - UNSIGNED-PAYLOAD is used as-is
 		// If the client explicitly sets UNSIGNED-PAYLOAD, we must use it as-is
 		// This is common with streaming uploads where the body can't be read twice
 		// The payload hash should remain "UNSIGNED-PAYLOAD" for signature verification

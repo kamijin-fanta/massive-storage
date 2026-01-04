@@ -64,13 +64,13 @@ type ListObjectVersionsOpts struct {
 
 // ListObjectVersionsResult represents the result of ListObjectVersions
 type ListObjectVersionsResult struct {
-	Objects         []ObjectMeta
-	DeleteMarkers   []VersionInfo
-	CommonPrefixes  []string
-	IsTruncated     bool
-	NextKeyMarker   string
+	Objects             []ObjectMeta
+	DeleteMarkers       []VersionInfo
+	CommonPrefixes      []string
+	IsTruncated         bool
+	NextKeyMarker       string
 	NextVersionIDMarker string
-	KeyCount        int
+	KeyCount            int
 }
 
 // MultipartSessionInfo represents a multipart upload session
@@ -84,11 +84,11 @@ type MultipartSessionInfo struct {
 
 // MultipartPartInfo represents information about an uploaded part
 type MultipartPartInfo struct {
-	PartNumber      int
-	BlobLocator     BlobLocator
-	ETag            string
-	Size            int64
-	LastModified    time.Time
+	PartNumber   int
+	BlobLocator  BlobLocator
+	ETag         string
+	Size         int64
+	LastModified time.Time
 }
 
 // ObjectPartInfo represents a part manifest for completed multipart objects.

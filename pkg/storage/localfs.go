@@ -30,7 +30,7 @@ type LocalFS struct {
 // NewLocalFS creates a new LocalFS storage
 func NewLocalFS(rootDir string) (*LocalFS, error) {
 	// Ensure root directory exists with secure permissions
-	if err := os.MkdirAll(rootDir, 0700); err != nil {
+	if err := os.MkdirAll(rootDir, 0o700); err != nil {
 		return nil, fmt.Errorf("failed to create root directory: %w", err)
 	}
 
@@ -44,8 +44,14 @@ func NewLocalFS(rootDir string) (*LocalFS, error) {
 func (fs *LocalFS) getBucketPath(bucket string) string {
 	path := filepath.Join(fs.rootDir, bucket)
 	// Ensure the resolved path is within rootDir
-	absRoot, _ := filepath.Abs(fs.rootDir)
-	absPath, _ := filepath.Abs(path)
+	absRoot, err := filepath.Abs(fs.rootDir)
+	if err != nil {
+		return ""
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return ""
+	}
 	if !strings.HasPrefix(absPath, absRoot+string(filepath.Separator)) && absPath != absRoot {
 		return ""
 	}
@@ -57,8 +63,14 @@ func (fs *LocalFS) getBucketPath(bucket string) string {
 func (fs *LocalFS) getObjectPath(bucket, key string) string {
 	path := filepath.Join(fs.rootDir, bucket, key)
 	// Ensure the resolved path is within rootDir
-	absRoot, _ := filepath.Abs(fs.rootDir)
-	absPath, _ := filepath.Abs(path)
+	absRoot, err := filepath.Abs(fs.rootDir)
+	if err != nil {
+		return ""
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return ""
+	}
 	if !strings.HasPrefix(absPath, absRoot+string(filepath.Separator)) && absPath != absRoot {
 		return ""
 	}
@@ -104,8 +116,8 @@ func validateBucketName(bucket string) error {
 
 	// Check for path traversal attempts
 	if strings.Contains(bucket, "..") || strings.Contains(bucket, "/") ||
-	   strings.Contains(bucket, "\\") || strings.HasPrefix(bucket, ".") ||
-	   strings.HasSuffix(bucket, ".") {
+		strings.Contains(bucket, "\\") || strings.HasPrefix(bucket, ".") ||
+		strings.HasSuffix(bucket, ".") {
 		return storageerrors.ErrInvalidBucketName
 	}
 
@@ -171,7 +183,7 @@ func (fs *LocalFS) CreateBucket(bucket string) error {
 	}
 
 	// Create bucket directory with secure permissions
-	if err := os.MkdirAll(bucketPath, 0700); err != nil {
+	if err := os.MkdirAll(bucketPath, 0o700); err != nil {
 		return fmt.Errorf("failed to create bucket: %w", err)
 	}
 
@@ -283,7 +295,7 @@ func (fs *LocalFS) saveMetadata(bucket, key string, metadata ObjectMetadata) err
 	metadataPath := fs.getMetadataPath(bucket, key)
 
 	// Ensure parent directory exists with secure permissions
-	if err := os.MkdirAll(filepath.Dir(metadataPath), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(metadataPath), 0o700); err != nil {
 		return fmt.Errorf("failed to create metadata directory: %w", err)
 	}
 
@@ -292,7 +304,7 @@ func (fs *LocalFS) saveMetadata(bucket, key string, metadata ObjectMetadata) err
 		return fmt.Errorf("failed to marshal metadata: %w", err)
 	}
 
-	if err := os.WriteFile(metadataPath, data, 0644); err != nil {
+	if err := os.WriteFile(metadataPath, data, 0o644); err != nil {
 		return fmt.Errorf("failed to write metadata: %w", err)
 	}
 
@@ -359,7 +371,7 @@ func (fs *LocalFS) PutObject(bucket, key string, data io.Reader, metadata Object
 	if versioningStatus == VersioningEnabled || versioningStatus == VersioningSuspended {
 		// Store in .versions directory
 		versionDir = fs.versionedObjectPath(bucket, key, versionID)
-		if err := os.MkdirAll(versionDir, 0700); err != nil {
+		if err := os.MkdirAll(versionDir, 0o700); err != nil {
 			return nil, fmt.Errorf("failed to create version directory: %w", err)
 		}
 	}
@@ -374,7 +386,7 @@ func (fs *LocalFS) PutObject(bucket, key string, data io.Reader, metadata Object
 		tempDir = filepath.Dir(objectPath)
 		bucketPath := fs.getBucketPath(bucket)
 		if tempDir != bucketPath {
-			if err := os.MkdirAll(tempDir, 0700); err != nil {
+			if err := os.MkdirAll(tempDir, 0o700); err != nil {
 				return nil, fmt.Errorf("failed to create object directory: %w", err)
 			}
 		}
@@ -427,7 +439,7 @@ func (fs *LocalFS) PutObject(bucket, key string, data io.Reader, metadata Object
 			return nil, fmt.Errorf("failed to marshal version metadata: %w", err)
 		}
 		metaPath := filepath.Join(versionDir, ".meta")
-		if err := os.WriteFile(metaPath, metaJSON, 0600); err != nil {
+		if err := os.WriteFile(metaPath, metaJSON, 0o600); err != nil {
 			return nil, fmt.Errorf("failed to write version metadata: %w", err)
 		}
 	} else {
@@ -806,7 +818,7 @@ func (fs *LocalFS) DeleteObject(bucket, key string, versionID string) (*VersionI
 		}
 
 		markerDir := fs.versionedObjectPath(bucket, key, deleteMarkerID)
-		if err := os.MkdirAll(markerDir, 0700); err != nil {
+		if err := os.MkdirAll(markerDir, 0o700); err != nil {
 			return nil, fmt.Errorf("failed to create delete marker directory: %w", err)
 		}
 
@@ -822,7 +834,7 @@ func (fs *LocalFS) DeleteObject(bucket, key string, versionID string) (*VersionI
 		}
 
 		metaPath := filepath.Join(markerDir, ".meta")
-		if err := os.WriteFile(metaPath, metaJSON, 0600); err != nil {
+		if err := os.WriteFile(metaPath, metaJSON, 0o600); err != nil {
 			return nil, fmt.Errorf("failed to write delete marker metadata: %w", err)
 		}
 
@@ -985,8 +997,8 @@ func (fs *LocalFS) ListObjects(bucket, prefix, startAfter string, maxKeys int) (
 
 		// Skip if path is in special directories
 		if strings.HasPrefix(relPath, ".versions/") ||
-		   strings.HasPrefix(relPath, ".uploads/") ||
-		   strings.Contains(relPath, "/.") {
+			strings.HasPrefix(relPath, ".uploads/") ||
+			strings.Contains(relPath, "/.") {
 			return nil
 		}
 
@@ -1087,8 +1099,13 @@ func calculateMultipartETag(parts []PartInfo) string {
 	h := md5.New()
 	for _, part := range parts {
 		// Decode hex ETag to binary
-		etag, _ := hex.DecodeString(part.ETag)
-		h.Write(etag)
+		etag, err := hex.DecodeString(part.ETag)
+		if err != nil {
+			// If ETag is not valid hex, use it as-is
+			h.Write([]byte(part.ETag))
+		} else {
+			h.Write(etag)
+		}
 	}
 	hash := hex.EncodeToString(h.Sum(nil))
 	return fmt.Sprintf("%s-%d", hash, len(parts))
@@ -1121,7 +1138,7 @@ func (fs *LocalFS) InitiateMultipartUpload(bucket, key string, metadata ObjectMe
 	// Create upload directory structure
 	uploadPath := fs.getUploadPath(bucket, uploadID)
 	partsPath := filepath.Join(uploadPath, "parts")
-	if err := os.MkdirAll(partsPath, 0700); err != nil {
+	if err := os.MkdirAll(partsPath, 0o700); err != nil {
 		return "", fmt.Errorf("failed to create upload directory: %w", err)
 	}
 
@@ -1141,7 +1158,7 @@ func (fs *LocalFS) InitiateMultipartUpload(bucket, key string, metadata ObjectMe
 		return "", fmt.Errorf("failed to marshal session: %w", err)
 	}
 
-	if err := os.WriteFile(sessionPath, data, 0644); err != nil {
+	if err := os.WriteFile(sessionPath, data, 0o644); err != nil {
 		return "", fmt.Errorf("failed to write session: %w", err)
 	}
 
@@ -1182,7 +1199,7 @@ func (fs *LocalFS) UploadPart(bucket, key, uploadID string, partNumber int, data
 
 	// Create part file
 	partPath := fs.getPartPath(bucket, uploadID, partNumber)
-	if err := os.MkdirAll(filepath.Dir(partPath), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(partPath), 0o700); err != nil {
 		return nil, fmt.Errorf("failed to create part directory: %w", err)
 	}
 
@@ -1227,7 +1244,7 @@ func (fs *LocalFS) UploadPart(bucket, key, uploadID string, partNumber int, data
 		return nil, fmt.Errorf("failed to marshal part metadata: %w", err)
 	}
 
-	if err := os.WriteFile(metadataPath, metadataData, 0644); err != nil {
+	if err := os.WriteFile(metadataPath, metadataData, 0o644); err != nil {
 		return nil, fmt.Errorf("failed to write part metadata: %w", err)
 	}
 
@@ -1344,7 +1361,7 @@ func (fs *LocalFS) CompleteMultipartUpload(bucket, key, uploadID string, parts [
 	if versioningStatus == VersioningEnabled {
 		// Versioned storage: save to .versions/{key}/{versionID}/
 		versionDir := fs.versionedObjectPath(bucket, key, versionID)
-		if err := os.MkdirAll(versionDir, 0700); err != nil {
+		if err := os.MkdirAll(versionDir, 0o700); err != nil {
 			return nil, fmt.Errorf("failed to create version directory: %w", err)
 		}
 
@@ -1399,7 +1416,7 @@ func (fs *LocalFS) CompleteMultipartUpload(bucket, key, uploadID string, parts [
 		}
 
 		metaPath := filepath.Join(versionDir, ".meta")
-		if err := os.WriteFile(metaPath, metaJSON, 0600); err != nil {
+		if err := os.WriteFile(metaPath, metaJSON, 0o600); err != nil {
 			return nil, fmt.Errorf("failed to write version metadata: %w", err)
 		}
 
@@ -1409,12 +1426,10 @@ func (fs *LocalFS) CompleteMultipartUpload(bucket, key, uploadID string, parts [
 		if err := os.Symlink(versionDir, linkPath); err != nil {
 			return nil, fmt.Errorf("failed to create symlink: %w", err)
 		}
-
-		finalObjectPath = linkPath
 	} else {
 		// Non-versioned storage: save to regular path
 		finalObjectPath = fs.getObjectPath(bucket, key)
-		if err := os.MkdirAll(filepath.Dir(finalObjectPath), 0700); err != nil {
+		if err := os.MkdirAll(filepath.Dir(finalObjectPath), 0o700); err != nil {
 			return nil, fmt.Errorf("failed to create object directory: %w", err)
 		}
 
@@ -1651,7 +1666,7 @@ func (fs *LocalFS) CopyObject(srcBucket, srcKey, destBucket, destKey string, opt
 
 	// Create destination directory if needed
 	if destDir != bucketPath {
-		if err := os.MkdirAll(destDir, 0700); err != nil {
+		if err := os.MkdirAll(destDir, 0o700); err != nil {
 			return nil, fmt.Errorf("failed to create destination directory: %w", err)
 		}
 	}
@@ -1764,7 +1779,7 @@ func (fs *LocalFS) PutBucketVersioning(bucket string, status VersioningStatus) e
 	// Save versioning configuration
 	configPath := fs.versioningConfigPath(bucket)
 	data := []byte(status)
-	if err := os.WriteFile(configPath, data, 0600); err != nil {
+	if err := os.WriteFile(configPath, data, 0o600); err != nil {
 		return fmt.Errorf("failed to write versioning config: %w", err)
 	}
 
@@ -1791,6 +1806,8 @@ func (fs *LocalFS) GetBucketVersioning(bucket string) (VersioningStatus, error) 
 }
 
 // getLatestVersion returns the version ID of the latest version by following the symlink
+//
+//nolint:unused // Reserved for future use
 func (fs *LocalFS) getLatestVersion(bucket, key string) (versionID string, isDeleteMarker bool, err error) {
 	linkPath := fs.getObjectPath(bucket, key)
 	target, err := os.Readlink(linkPath)
@@ -1855,7 +1872,10 @@ func (fs *LocalFS) ListObjectVersions(bucket, prefix, keyMarker, versionIDMarker
 		}
 
 		// Extract key and version ID from path
-		rel, _ := filepath.Rel(versionsDir, path)
+		rel, err := filepath.Rel(versionsDir, path)
+		if err != nil {
+			return nil // Skip if we can't get relative path
+		}
 		parts := strings.Split(rel, string(filepath.Separator))
 		if len(parts) < 2 {
 			return nil

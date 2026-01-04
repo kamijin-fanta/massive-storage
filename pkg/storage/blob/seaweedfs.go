@@ -87,7 +87,10 @@ func (s *SeaweedFSBlobStore) Put(ctx context.Context, r io.Reader, size int64, c
 	defer uploadResp.Body.Close()
 
 	if uploadResp.StatusCode != http.StatusCreated && uploadResp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(uploadResp.Body)
+		body, err := io.ReadAll(uploadResp.Body)
+		if err != nil {
+			return "", "", fmt.Errorf("upload failed with status %d (failed to read response body: %w)", uploadResp.StatusCode, err)
+		}
 		return "", "", fmt.Errorf("upload failed with status %d: %s", uploadResp.StatusCode, string(body))
 	}
 
@@ -144,8 +147,11 @@ func (s *SeaweedFSBlobStore) Get(ctx context.Context, loc types.BlobLocator) (io
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
+		if err != nil {
+			return nil, fmt.Errorf("get failed with status %d (failed to read response body: %w)", resp.StatusCode, err)
+		}
 		return nil, fmt.Errorf("get failed with status %d: %s", resp.StatusCode, string(body))
 	}
 
@@ -189,8 +195,11 @@ func (s *SeaweedFSBlobStore) GetRange(ctx context.Context, loc types.BlobLocator
 
 	// Accept both 200 (full content) and 206 (partial content)
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		body, _ := io.ReadAll(resp.Body)
+		body, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
+		if err != nil {
+			return nil, fmt.Errorf("get failed with status %d (failed to read response body: %w)", resp.StatusCode, err)
+		}
 		return nil, fmt.Errorf("get failed with status %d: %s", resp.StatusCode, string(body))
 	}
 
@@ -224,7 +233,10 @@ func (s *SeaweedFSBlobStore) Delete(ctx context.Context, loc types.BlobLocator) 
 
 	// Accept both 200 and 404 (already deleted)
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusNotFound {
-		body, _ := io.ReadAll(resp.Body)
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return fmt.Errorf("delete failed with status %d (failed to read response body: %w)", resp.StatusCode, err)
+		}
 		return fmt.Errorf("delete failed with status %d: %s", resp.StatusCode, string(body))
 	}
 

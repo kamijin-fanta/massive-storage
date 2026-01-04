@@ -1839,7 +1839,7 @@ func TestCopyObjectIntegration(t *testing.T) {
 		Body:        strings.NewReader(srcData),
 		ContentType: aws.String("text/plain"),
 		Metadata: map[string]string{
-			"author": "testuser",
+			"author":  "testuser",
 			"version": "1.0",
 		},
 	})
@@ -1988,10 +1988,10 @@ func TestCopyObjectIntegration(t *testing.T) {
 
 		// Copy with matching ETag
 		_, err = client.CopyObject(ctx, &s3.CopyObjectInput{
-			Bucket:                aws.String(destBucket),
-			Key:                   aws.String(destKey),
-			CopySource:            aws.String(srcBucket + "/" + srcKey),
-			CopySourceIfMatch:     headOutput.ETag,
+			Bucket:            aws.String(destBucket),
+			Key:               aws.String(destKey),
+			CopySource:        aws.String(srcBucket + "/" + srcKey),
+			CopySourceIfMatch: headOutput.ETag,
 		})
 		if err != nil {
 			t.Fatalf("CopyObject with matching ETag failed: %v", err)
@@ -1999,10 +1999,10 @@ func TestCopyObjectIntegration(t *testing.T) {
 
 		// Try copy with non-matching ETag (should fail)
 		_, err = client.CopyObject(ctx, &s3.CopyObjectInput{
-			Bucket:                aws.String(destBucket),
-			Key:                   aws.String(destKey + "-fail"),
-			CopySource:            aws.String(srcBucket + "/" + srcKey),
-			CopySourceIfMatch:     aws.String("\"wrong-etag\""),
+			Bucket:            aws.String(destBucket),
+			Key:               aws.String(destKey + "-fail"),
+			CopySource:        aws.String(srcBucket + "/" + srcKey),
+			CopySourceIfMatch: aws.String("\"wrong-etag\""),
 		})
 		if err == nil {
 			t.Error("CopyObject with non-matching ETag should fail")

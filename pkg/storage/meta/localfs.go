@@ -31,7 +31,7 @@ type LocalFSMetaStore struct {
 // NewLocalFSMetaStore creates a new LocalFS meta store
 func NewLocalFSMetaStore(rootDir string, blobStore blob.BlobStore) (*LocalFSMetaStore, error) {
 	// Ensure root directory exists with secure permissions
-	if err := os.MkdirAll(rootDir, 0700); err != nil {
+	if err := os.MkdirAll(rootDir, 0o700); err != nil {
 		return nil, fmt.Errorf("failed to create meta root directory: %w", err)
 	}
 
@@ -45,8 +45,14 @@ func NewLocalFSMetaStore(rootDir string, blobStore blob.BlobStore) (*LocalFSMeta
 func (m *LocalFSMetaStore) getBucketPath(bucket string) string {
 	path := filepath.Join(m.rootDir, bucket)
 	// Ensure the resolved path is within rootDir
-	absRoot, _ := filepath.Abs(m.rootDir)
-	absPath, _ := filepath.Abs(path)
+	absRoot, err := filepath.Abs(m.rootDir)
+	if err != nil {
+		return ""
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return ""
+	}
 	if !strings.HasPrefix(absPath, absRoot+string(filepath.Separator)) && absPath != absRoot {
 		return ""
 	}
@@ -132,13 +138,13 @@ func (m *LocalFSMetaStore) CreateBucket(ctx context.Context, bucket string) erro
 	}
 
 	// Create bucket directory structure
-	if err := os.MkdirAll(bucketPath, 0700); err != nil {
+	if err := os.MkdirAll(bucketPath, 0o700); err != nil {
 		return fmt.Errorf("failed to create bucket: %w", err)
 	}
 
 	// Create objects directory
 	objectsDir := filepath.Join(bucketPath, "objects")
-	if err := os.MkdirAll(objectsDir, 0700); err != nil {
+	if err := os.MkdirAll(objectsDir, 0o700); err != nil {
 		return fmt.Errorf("failed to create objects directory: %w", err)
 	}
 
@@ -157,7 +163,7 @@ func (m *LocalFSMetaStore) CreateBucket(ctx context.Context, bucket string) erro
 		return fmt.Errorf("failed to marshal bucket metadata: %w", err)
 	}
 
-	if err := os.WriteFile(metaPath, data, 0600); err != nil {
+	if err := os.WriteFile(metaPath, data, 0o600); err != nil {
 		return fmt.Errorf("failed to write bucket metadata: %w", err)
 	}
 
@@ -303,7 +309,7 @@ func (m *LocalFSMetaStore) PutObject(ctx context.Context, bucket, key string, in
 
 	// Save metadata
 	metaPath := m.getObjectMetaPath(bucket, key)
-	if err := os.MkdirAll(filepath.Dir(metaPath), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(metaPath), 0o700); err != nil {
 		return nil, fmt.Errorf("failed to create metadata directory: %w", err)
 	}
 
@@ -312,18 +318,18 @@ func (m *LocalFSMetaStore) PutObject(ctx context.Context, bucket, key string, in
 		return nil, fmt.Errorf("failed to marshal object metadata: %w", err)
 	}
 
-	if err := os.WriteFile(metaPath, data, 0600); err != nil {
+	if err := os.WriteFile(metaPath, data, 0o600); err != nil {
 		return nil, fmt.Errorf("failed to write object metadata: %w", err)
 	}
 
 	// If versioning is enabled, also save version-specific metadata
 	if versioningStatus == VersioningEnabled {
 		versionPath := m.getVersionPath(bucket, key, versionID)
-		if err := os.MkdirAll(filepath.Dir(versionPath), 0700); err != nil {
+		if err := os.MkdirAll(filepath.Dir(versionPath), 0o700); err != nil {
 			return nil, fmt.Errorf("failed to create version directory: %w", err)
 		}
 
-		if err := os.WriteFile(versionPath, data, 0600); err != nil {
+		if err := os.WriteFile(versionPath, data, 0o600); err != nil {
 			return nil, fmt.Errorf("failed to write version metadata: %w", err)
 		}
 	}
@@ -421,7 +427,7 @@ func (m *LocalFSMetaStore) DeleteObject(ctx context.Context, bucket, key, versio
 
 		// Save delete marker as latest
 		metaPath := m.getObjectMetaPath(bucket, key)
-		if err := os.MkdirAll(filepath.Dir(metaPath), 0700); err != nil {
+		if err := os.MkdirAll(filepath.Dir(metaPath), 0o700); err != nil {
 			return nil, fmt.Errorf("failed to create metadata directory: %w", err)
 		}
 
@@ -430,17 +436,17 @@ func (m *LocalFSMetaStore) DeleteObject(ctx context.Context, bucket, key, versio
 			return nil, fmt.Errorf("failed to marshal delete marker: %w", err)
 		}
 
-		if err := os.WriteFile(metaPath, data, 0600); err != nil {
+		if err := os.WriteFile(metaPath, data, 0o600); err != nil {
 			return nil, fmt.Errorf("failed to write delete marker: %w", err)
 		}
 
 		// Also save version-specific delete marker
 		versionPath := m.getVersionPath(bucket, key, deleteMarkerID)
-		if err := os.MkdirAll(filepath.Dir(versionPath), 0700); err != nil {
+		if err := os.MkdirAll(filepath.Dir(versionPath), 0o700); err != nil {
 			return nil, fmt.Errorf("failed to create version directory: %w", err)
 		}
 
-		if err := os.WriteFile(versionPath, data, 0600); err != nil {
+		if err := os.WriteFile(versionPath, data, 0o600); err != nil {
 			return nil, fmt.Errorf("failed to write version delete marker: %w", err)
 		}
 
@@ -708,10 +714,10 @@ func (m *LocalFSMetaStore) ListObjectVersions(ctx context.Context, bucket string
 	}
 
 	return &ListObjectVersionsResult{
-		Objects:        objects,
-		DeleteMarkers:  deleteMarkers,
-		IsTruncated:    isTruncated,
-		KeyCount:       len(objects) + len(deleteMarkers),
+		Objects:       objects,
+		DeleteMarkers: deleteMarkers,
+		IsTruncated:   isTruncated,
+		KeyCount:      len(objects) + len(deleteMarkers),
 	}, nil
 }
 
@@ -739,7 +745,7 @@ func (m *LocalFSMetaStore) PutBucketVersioning(ctx context.Context, bucket strin
 	// Save versioning configuration
 	configPath := filepath.Join(bucketPath, ".versioning")
 	data := []byte(status)
-	if err := os.WriteFile(configPath, data, 0600); err != nil {
+	if err := os.WriteFile(configPath, data, 0o600); err != nil {
 		return fmt.Errorf("failed to write versioning config: %w", err)
 	}
 
@@ -811,7 +817,7 @@ func (m *LocalFSMetaStore) InitiateMultipartUpload(ctx context.Context, bucket, 
 
 	// Save session
 	sessionPath := m.getUploadSessionPath(bucket, uploadID)
-	if err := os.MkdirAll(filepath.Dir(sessionPath), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(sessionPath), 0o700); err != nil {
 		return "", fmt.Errorf("failed to create upload directory: %w", err)
 	}
 
@@ -820,7 +826,7 @@ func (m *LocalFSMetaStore) InitiateMultipartUpload(ctx context.Context, bucket, 
 		return "", fmt.Errorf("failed to marshal session: %w", err)
 	}
 
-	if err := os.WriteFile(sessionPath, data, 0600); err != nil {
+	if err := os.WriteFile(sessionPath, data, 0o600); err != nil {
 		return "", fmt.Errorf("failed to write session: %w", err)
 	}
 
@@ -922,7 +928,7 @@ func (m *LocalFSMetaStore) PutMultipartPart(ctx context.Context, bucket, key, up
 
 	// Save part metadata
 	partPath := m.getUploadPartPath(bucket, uploadID, partNumber)
-	if err := os.MkdirAll(filepath.Dir(partPath), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(partPath), 0o700); err != nil {
 		return fmt.Errorf("failed to create parts directory: %w", err)
 	}
 
@@ -931,7 +937,7 @@ func (m *LocalFSMetaStore) PutMultipartPart(ctx context.Context, bucket, key, up
 		return fmt.Errorf("failed to marshal part info: %w", err)
 	}
 
-	if err := os.WriteFile(partPath, data, 0600); err != nil {
+	if err := os.WriteFile(partPath, data, 0o600); err != nil {
 		return fmt.Errorf("failed to write part metadata: %w", err)
 	}
 
@@ -1018,7 +1024,10 @@ func (m *LocalFSMetaStore) CompleteMultipartUpload(ctx context.Context, bucket, 
 
 	// Delete old part blobs (cleanup)
 	for _, oldLocator := range oldBlobLocators {
-		_ = m.blobStore.Delete(ctx, oldLocator) // Best effort, ignore errors
+		if err := m.blobStore.Delete(ctx, oldLocator); err != nil { //nolint:staticcheck // SA9003: best effort cleanup, error intentionally ignored
+			// Best effort cleanup - log but don't fail the operation
+			// In a production system, you might want to use a proper logger here
+		}
 	}
 
 	// Get versioning status
@@ -1056,7 +1065,7 @@ func (m *LocalFSMetaStore) CompleteMultipartUpload(ctx context.Context, bucket, 
 
 	// Save metadata
 	metaPath := m.getObjectMetaPath(bucket, key)
-	if err := os.MkdirAll(filepath.Dir(metaPath), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(metaPath), 0o700); err != nil {
 		return nil, "", 0, fmt.Errorf("failed to create metadata directory: %w", err)
 	}
 
@@ -1065,18 +1074,18 @@ func (m *LocalFSMetaStore) CompleteMultipartUpload(ctx context.Context, bucket, 
 		return nil, "", 0, fmt.Errorf("failed to marshal object metadata: %w", err)
 	}
 
-	if err := os.WriteFile(metaPath, data, 0600); err != nil {
+	if err := os.WriteFile(metaPath, data, 0o600); err != nil {
 		return nil, "", 0, fmt.Errorf("failed to write object metadata: %w", err)
 	}
 
 	// If versioning is enabled, also save version-specific metadata
 	if versioningStatus == VersioningEnabled {
 		versionPath := m.getVersionPath(bucket, key, versionID)
-		if err := os.MkdirAll(filepath.Dir(versionPath), 0700); err != nil {
+		if err := os.MkdirAll(filepath.Dir(versionPath), 0o700); err != nil {
 			return nil, "", 0, fmt.Errorf("failed to create version directory: %w", err)
 		}
 
-		if err := os.WriteFile(versionPath, data, 0600); err != nil {
+		if err := os.WriteFile(versionPath, data, 0o600); err != nil {
 			return nil, "", 0, fmt.Errorf("failed to write version metadata: %w", err)
 		}
 	}

@@ -32,18 +32,18 @@ type Bucket struct {
 
 // ListBucketResult is the XML response for ListObjectsV2
 type ListBucketResult struct {
-	XMLName        xml.Name   `xml:"ListBucketResult"`
-	Xmlns          string     `xml:"xmlns,attr"`
-	Name           string     `xml:"Name"`
-	Prefix         string     `xml:"Prefix"`
-	MaxKeys        int        `xml:"MaxKeys"`
-	IsTruncated    bool       `xml:"IsTruncated"`
-	Contents       []Contents `xml:"Contents"`
-	KeyCount       int        `xml:"KeyCount"`
-	ContinuationToken     string `xml:"ContinuationToken,omitempty"`
-	NextContinuationToken string `xml:"NextContinuationToken,omitempty"`
-	StartAfter            string `xml:"StartAfter,omitempty"`
-	Delimiter             string `xml:"Delimiter,omitempty"`
+	XMLName               xml.Name       `xml:"ListBucketResult"`
+	Xmlns                 string         `xml:"xmlns,attr"`
+	Name                  string         `xml:"Name"`
+	Prefix                string         `xml:"Prefix"`
+	MaxKeys               int            `xml:"MaxKeys"`
+	IsTruncated           bool           `xml:"IsTruncated"`
+	Contents              []Contents     `xml:"Contents"`
+	KeyCount              int            `xml:"KeyCount"`
+	ContinuationToken     string         `xml:"ContinuationToken,omitempty"`
+	NextContinuationToken string         `xml:"NextContinuationToken,omitempty"`
+	StartAfter            string         `xml:"StartAfter,omitempty"`
+	Delimiter             string         `xml:"Delimiter,omitempty"`
 	CommonPrefixes        []CommonPrefix `xml:"CommonPrefixes,omitempty"`
 }
 
@@ -179,17 +179,17 @@ type VersioningConfiguration struct {
 
 // ListVersionsResult is the XML response for ListObjectVersions
 type ListVersionsResult struct {
-	XMLName             xml.Name          `xml:"ListVersionsResult"`
-	Xmlns               string            `xml:"xmlns,attr"`
-	Name                string            `xml:"Name"`
-	Prefix              string            `xml:"Prefix,omitempty"`
-	KeyMarker           string            `xml:"KeyMarker,omitempty"`
-	VersionIdMarker     string            `xml:"VersionIdMarker,omitempty"`
-	NextKeyMarker       string            `xml:"NextKeyMarker,omitempty"`
-	NextVersionIdMarker string            `xml:"NextVersionIdMarker,omitempty"`
-	MaxKeys             int               `xml:"MaxKeys"`
-	IsTruncated         bool              `xml:"IsTruncated"`
-	Versions            []VersionEntry    `xml:"Version,omitempty"`
+	XMLName             xml.Name            `xml:"ListVersionsResult"`
+	Xmlns               string              `xml:"xmlns,attr"`
+	Name                string              `xml:"Name"`
+	Prefix              string              `xml:"Prefix,omitempty"`
+	KeyMarker           string              `xml:"KeyMarker,omitempty"`
+	VersionIdMarker     string              `xml:"VersionIdMarker,omitempty"`
+	NextKeyMarker       string              `xml:"NextKeyMarker,omitempty"`
+	NextVersionIdMarker string              `xml:"NextVersionIdMarker,omitempty"`
+	MaxKeys             int                 `xml:"MaxKeys"`
+	IsTruncated         bool                `xml:"IsTruncated"`
+	Versions            []VersionEntry      `xml:"Version,omitempty"`
 	DeleteMarkers       []DeleteMarkerEntry `xml:"DeleteMarker,omitempty"`
 }
 

@@ -2,8 +2,6 @@ module github.com/kamijin-fanta/massive-storage
 
 go 1.23.0
 
-toolchain go1.24.11
-
 require (
 	github.com/aws/aws-sdk-go-v2 v1.41.0
 	github.com/aws/aws-sdk-go-v2/credentials v1.19.6

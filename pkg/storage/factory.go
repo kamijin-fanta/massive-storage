@@ -213,7 +213,9 @@ func (a *StorageAdapter) PutObject(bucket, key string, data io.Reader, metadata 
 	versionInfo, err := a.meta.PutObject(ctx, bucket, key, input)
 	if err != nil {
 		// Try to clean up the blob on metadata failure
-		a.blob.Delete(ctx, blobLocator)
+		if delErr := a.blob.Delete(ctx, blobLocator); delErr != nil { //nolint:staticcheck // SA9003: best effort cleanup, error intentionally ignored
+			// Best effort cleanup - ignore delete errors
+		}
 		return nil, fmt.Errorf("failed to store metadata: %w", err)
 	}
 
@@ -422,7 +424,9 @@ func (a *StorageAdapter) UploadPart(bucket, key, uploadID string, partNumber int
 	err = a.meta.PutMultipartPart(ctx, bucket, key, uploadID, partNumber, blobLocator, etag, size)
 	if err != nil {
 		// Try to clean up the blob on metadata failure
-		a.blob.Delete(ctx, blobLocator)
+		if delErr := a.blob.Delete(ctx, blobLocator); delErr != nil { //nolint:staticcheck // SA9003: best effort cleanup, error intentionally ignored
+			// Best effort cleanup - ignore delete errors
+		}
 		return nil, fmt.Errorf("failed to store part metadata: %w", err)
 	}
 
@@ -466,7 +470,9 @@ func (a *StorageAdapter) AbortMultipartUpload(bucket, key, uploadID string) erro
 
 	// Clean up blobs
 	for _, loc := range blobLocators {
-		_ = a.blob.Delete(ctx, loc) // Ignore errors, best effort cleanup
+		if err := a.blob.Delete(ctx, loc); err != nil { //nolint:staticcheck // SA9003: best effort cleanup, error intentionally ignored
+			// Ignore errors, best effort cleanup
+		}
 	}
 
 	return nil

@@ -478,7 +478,7 @@ func TestCompleteMultipartUpload(t *testing.T) {
 	// Upload multiple parts (each >= 5MB for all except last)
 	part1Data := bytes.Repeat([]byte("a"), 5*1024*1024) // 5MB
 	part2Data := bytes.Repeat([]byte("b"), 5*1024*1024) // 5MB
-	part3Data := []byte("c")                             // Small last part is OK
+	part3Data := []byte("c")                            // Small last part is OK
 
 	partInfo1, _ := fs.UploadPart("test-bucket", "test-key", uploadID, 1, bytes.NewReader(part1Data))
 	partInfo2, _ := fs.UploadPart("test-bucket", "test-key", uploadID, 2, bytes.NewReader(part2Data))
@@ -695,7 +695,7 @@ func TestCompleteMultipartUploadEntityTooSmall(t *testing.T) {
 	uploadID, _ := fs.InitiateMultipartUpload("test-bucket", "test-key", metadata)
 
 	// Upload parts where the first is too small (< 5MB)
-	part1Data := []byte("small")                          // Too small
+	part1Data := []byte("small")                        // Too small
 	part2Data := bytes.Repeat([]byte("x"), 5*1024*1024) // OK size
 
 	partInfo1, _ := fs.UploadPart("test-bucket", "test-key", uploadID, 1, bytes.NewReader(part1Data))
@@ -1087,16 +1087,16 @@ func TestCopyObject(t *testing.T) {
 	}
 
 	tests := []struct {
-		name              string
-		srcBucket         string
-		srcKey            string
-		destBucket        string
-		destKey           string
-		opts              *CopyObjectOptions
-		wantErr           error
-		checkMetadata     bool
-		wantContentType   string
-		wantCustomMeta    map[string]string
+		name            string
+		srcBucket       string
+		srcKey          string
+		destBucket      string
+		destKey         string
+		opts            *CopyObjectOptions
+		wantErr         error
+		checkMetadata   bool
+		wantContentType string
+		wantCustomMeta  map[string]string
 	}{
 		{
 			name:            "copy within same bucket",
