@@ -82,3 +82,9 @@ run-dev: ## Run the server in development mode (no auth, local storage)
 
 lint: ## Run golangci-lint (same as CI)
 	go run github.com/golangci/golangci-lint/cmd/golangci-lint@v1.64.8 run --timeout=5m
+
+format: ## Format Go code with gofmt and goimports
+	@echo "Running gofmt..."
+	gofmt -s -w .
+	@echo "Running goimports..."
+	go run golang.org/x/tools/cmd/goimports@latest -w -local github.com/kamijin-fanta/massive-storage .
