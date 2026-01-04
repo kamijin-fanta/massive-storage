@@ -9,7 +9,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/kamijin-fanta/massive-storage/pkg/storage/meta"
+	"github.com/kamijin-fanta/massive-storage/pkg/storage/types"
 )
 
 // SeaweedFSBlobStore implements BlobStore interface using SeaweedFS File Server API
@@ -40,7 +40,7 @@ type assignResponse struct {
 }
 
 // Put stores a blob and returns its locator (Fid) and ETag
-func (s *SeaweedFSBlobStore) Put(ctx context.Context, r io.Reader, size int64, contentType string) (meta.BlobLocator, string, error) {
+func (s *SeaweedFSBlobStore) Put(ctx context.Context, r io.Reader, size int64, contentType string) (types.BlobLocator, string, error) {
 	// Step 1: Assign a file ID from master
 	assignURL := fmt.Sprintf("%s/dir/assign", s.masterURL)
 	resp, err := s.httpClient.Get(assignURL)
@@ -111,11 +111,11 @@ func (s *SeaweedFSBlobStore) Put(ctx context.Context, r io.Reader, size int64, c
 	// Format: "fid@volumeURL" to include volume server URL for retrieval
 	locator := fmt.Sprintf("%s@%s", assign.Fid, assign.URL)
 
-	return meta.BlobLocator(locator), uploadResult.ETag, nil
+	return types.BlobLocator(locator), uploadResult.ETag, nil
 }
 
 // Get retrieves a blob by its locator (Fid)
-func (s *SeaweedFSBlobStore) Get(ctx context.Context, loc meta.BlobLocator) (io.ReadCloser, error) {
+func (s *SeaweedFSBlobStore) Get(ctx context.Context, loc types.BlobLocator) (io.ReadCloser, error) {
 	// Parse locator to extract Fid and volume URL
 	parts := strings.Split(string(loc), "@")
 	if len(parts) != 2 {
@@ -153,7 +153,7 @@ func (s *SeaweedFSBlobStore) Get(ctx context.Context, loc meta.BlobLocator) (io.
 }
 
 // GetRange retrieves a partial blob content
-func (s *SeaweedFSBlobStore) GetRange(ctx context.Context, loc meta.BlobLocator, rangeInfo *RangeInfo) (io.ReadCloser, error) {
+func (s *SeaweedFSBlobStore) GetRange(ctx context.Context, loc types.BlobLocator, rangeInfo *RangeInfo) (io.ReadCloser, error) {
 	// Parse locator to extract Fid and volume URL
 	parts := strings.Split(string(loc), "@")
 	if len(parts) != 2 {
@@ -198,7 +198,7 @@ func (s *SeaweedFSBlobStore) GetRange(ctx context.Context, loc meta.BlobLocator,
 }
 
 // Delete removes a blob by its locator (Fid)
-func (s *SeaweedFSBlobStore) Delete(ctx context.Context, loc meta.BlobLocator) error {
+func (s *SeaweedFSBlobStore) Delete(ctx context.Context, loc types.BlobLocator) error {
 	// Parse locator to extract Fid and volume URL
 	parts := strings.Split(string(loc), "@")
 	if len(parts) != 2 {
@@ -232,7 +232,7 @@ func (s *SeaweedFSBlobStore) Delete(ctx context.Context, loc meta.BlobLocator) e
 }
 
 // Head retrieves blob metadata without the content
-func (s *SeaweedFSBlobStore) Head(ctx context.Context, loc meta.BlobLocator) (size int64, err error) {
+func (s *SeaweedFSBlobStore) Head(ctx context.Context, loc types.BlobLocator) (size int64, err error) {
 	// Parse locator to extract Fid and volume URL
 	parts := strings.Split(string(loc), "@")
 	if len(parts) != 2 {

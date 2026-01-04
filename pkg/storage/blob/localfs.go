@@ -9,7 +9,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/kamijin-fanta/massive-storage/pkg/storage/meta"
+	"github.com/kamijin-fanta/massive-storage/pkg/storage/types"
 )
 
 // LocalFSBlobStore implements BlobStore interface using local filesystem
@@ -30,7 +30,7 @@ func NewLocalFSBlobStore(rootDir string) (*LocalFSBlobStore, error) {
 }
 
 // Put stores a blob and returns its locator and ETag
-func (b *LocalFSBlobStore) Put(ctx context.Context, r io.Reader, size int64, contentType string) (meta.BlobLocator, string, error) {
+func (b *LocalFSBlobStore) Put(ctx context.Context, r io.Reader, size int64, contentType string) (types.BlobLocator, string, error) {
 	// Create a temporary file
 	tempFile, err := os.CreateTemp(b.rootDir, ".blob-tmp-")
 	if err != nil {
@@ -68,7 +68,7 @@ func (b *LocalFSBlobStore) Put(ctx context.Context, r io.Reader, size int64, con
 	// Check if blob already exists (deduplication)
 	if _, err := os.Stat(finalPath); err == nil {
 		// Blob already exists, just return the locator
-		return meta.BlobLocator(finalPath), etag, nil
+		return types.BlobLocator(finalPath), etag, nil
 	}
 
 	// Move temp file to final location
@@ -76,11 +76,11 @@ func (b *LocalFSBlobStore) Put(ctx context.Context, r io.Reader, size int64, con
 		return "", "", fmt.Errorf("failed to move blob: %w", err)
 	}
 
-	return meta.BlobLocator(finalPath), etag, nil
+	return types.BlobLocator(finalPath), etag, nil
 }
 
 // Get retrieves a blob by its locator
-func (b *LocalFSBlobStore) Get(ctx context.Context, loc meta.BlobLocator) (io.ReadCloser, error) {
+func (b *LocalFSBlobStore) Get(ctx context.Context, loc types.BlobLocator) (io.ReadCloser, error) {
 	path := string(loc)
 
 	file, err := os.Open(path)
@@ -95,7 +95,7 @@ func (b *LocalFSBlobStore) Get(ctx context.Context, loc meta.BlobLocator) (io.Re
 }
 
 // GetRange retrieves a partial blob content
-func (b *LocalFSBlobStore) GetRange(ctx context.Context, loc meta.BlobLocator, rangeInfo *RangeInfo) (io.ReadCloser, error) {
+func (b *LocalFSBlobStore) GetRange(ctx context.Context, loc types.BlobLocator, rangeInfo *RangeInfo) (io.ReadCloser, error) {
 	path := string(loc)
 
 	file, err := os.Open(path)
@@ -141,7 +141,7 @@ func (b *LocalFSBlobStore) GetRange(ctx context.Context, loc meta.BlobLocator, r
 }
 
 // Delete removes a blob by its locator
-func (b *LocalFSBlobStore) Delete(ctx context.Context, loc meta.BlobLocator) error {
+func (b *LocalFSBlobStore) Delete(ctx context.Context, loc types.BlobLocator) error {
 	path := string(loc)
 
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
@@ -152,7 +152,7 @@ func (b *LocalFSBlobStore) Delete(ctx context.Context, loc meta.BlobLocator) err
 }
 
 // Head retrieves blob metadata without the content
-func (b *LocalFSBlobStore) Head(ctx context.Context, loc meta.BlobLocator) (size int64, err error) {
+func (b *LocalFSBlobStore) Head(ctx context.Context, loc types.BlobLocator) (size int64, err error) {
 	path := string(loc)
 
 	stat, err := os.Stat(path)

@@ -3,10 +3,12 @@ package meta
 import (
 	"context"
 	"time"
+
+	"github.com/kamijin-fanta/massive-storage/pkg/storage/types"
 )
 
-// BlobLocator represents a reference to a blob in the blob store
-type BlobLocator string
+// BlobLocator is an alias for types.BlobLocator for backward compatibility
+type BlobLocator = types.BlobLocator
 
 // PutObjectMetaInput holds metadata for storing an object
 type PutObjectMetaInput struct {

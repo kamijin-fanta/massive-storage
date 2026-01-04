@@ -31,16 +31,16 @@ func NewStorageBackend(cfg *config.Config) (*StorageBackend, error) {
 
 // newLocalStorage creates LocalFS-based storage backend
 func newLocalStorage(cfg *config.Config) (*StorageBackend, error) {
-	// Create LocalFS MetaStore
-	metaStore, err := meta.NewLocalFSMetaStore(cfg.DataDir + "/meta")
-	if err != nil {
-		return nil, fmt.Errorf("failed to create LocalFS meta store: %w", err)
-	}
-
-	// Create LocalFS BlobStore
+	// Create LocalFS BlobStore first
 	blobStore, err := blob.NewLocalFSBlobStore(cfg.DataDir + "/blobs")
 	if err != nil {
 		return nil, fmt.Errorf("failed to create LocalFS blob store: %w", err)
+	}
+
+	// Create LocalFS MetaStore with BlobStore reference
+	metaStore, err := meta.NewLocalFSMetaStore(cfg.DataDir+"/meta", blobStore)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create LocalFS meta store: %w", err)
 	}
 
 	return &StorageBackend{

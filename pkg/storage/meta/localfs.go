@@ -1,10 +1,12 @@
 package meta
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -13,6 +15,7 @@ import (
 	"unicode"
 
 	storageerrors "github.com/kamijin-fanta/massive-storage/pkg/errors"
+	"github.com/kamijin-fanta/massive-storage/pkg/storage/blob"
 )
 
 const (
@@ -21,18 +24,20 @@ const (
 
 // LocalFSMetaStore implements MetaStore interface using local filesystem
 type LocalFSMetaStore struct {
-	rootDir string
+	rootDir   string
+	blobStore blob.BlobStore
 }
 
 // NewLocalFSMetaStore creates a new LocalFS meta store
-func NewLocalFSMetaStore(rootDir string) (*LocalFSMetaStore, error) {
+func NewLocalFSMetaStore(rootDir string, blobStore blob.BlobStore) (*LocalFSMetaStore, error) {
 	// Ensure root directory exists with secure permissions
 	if err := os.MkdirAll(rootDir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create meta root directory: %w", err)
 	}
 
 	return &LocalFSMetaStore{
-		rootDir: rootDir,
+		rootDir:   rootDir,
+		blobStore: blobStore,
 	}, nil
 }
 
@@ -984,9 +989,37 @@ func (m *LocalFSMetaStore) CompleteMultipartUpload(ctx context.Context, bucket, 
 		totalSize += partInfo.Size
 	}
 
-	// Note: In a real implementation with manifest-based multipart,
-	// we would save part manifest here instead of concatenating blobs
-	// For now, we'll just return metadata for the completed object
+	// Concatenate all part blobs into a single blob
+	var mergedBlob bytes.Buffer
+	var oldBlobLocators []BlobLocator
+
+	for _, partInfo := range partInfos {
+		// Read part blob
+		reader, err := m.blobStore.Get(ctx, partInfo.BlobLocator)
+		if err != nil {
+			return nil, "", 0, fmt.Errorf("failed to read part blob %s: %w", partInfo.BlobLocator, err)
+		}
+
+		// Copy to merged blob
+		_, err = io.Copy(&mergedBlob, reader)
+		reader.Close()
+		if err != nil {
+			return nil, "", 0, fmt.Errorf("failed to merge part blob: %w", err)
+		}
+
+		oldBlobLocators = append(oldBlobLocators, partInfo.BlobLocator)
+	}
+
+	// Upload merged blob
+	mergedBlobLocator, _, err := m.blobStore.Put(ctx, &mergedBlob, totalSize, session.Metadata.ContentType)
+	if err != nil {
+		return nil, "", 0, fmt.Errorf("failed to upload merged blob: %w", err)
+	}
+
+	// Delete old part blobs (cleanup)
+	for _, oldLocator := range oldBlobLocators {
+		_ = m.blobStore.Delete(ctx, oldLocator) // Best effort, ignore errors
+	}
 
 	// Get versioning status
 	versioningStatus, err := m.GetBucketVersioning(ctx, bucket)
@@ -1010,7 +1043,7 @@ func (m *LocalFSMetaStore) CompleteMultipartUpload(ctx context.Context, bucket, 
 	objMeta := ObjectMeta{
 		Key:            key,
 		VersionID:      versionID,
-		BlobLocator:    BlobLocator(fmt.Sprintf("multipart:%s", uploadID)),
+		BlobLocator:    mergedBlobLocator,
 		ETag:           compositeETag,
 		Size:           totalSize,
 		ContentType:    session.Metadata.ContentType,
