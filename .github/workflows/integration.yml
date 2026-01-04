@@ -12,6 +12,7 @@ jobs:
   integration-test-full:
     name: Full Integration Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -34,7 +35,7 @@ jobs:
           echo "All services are ready"
 
       - name: Run all integration tests
-        run: make test-integration
+        run: make test-integration-ci
         env:
           TIKV_PD_ADDRS: 127.0.0.1:2379
           SEAWEEDFS_MASTER_URL: http://localhost:9333

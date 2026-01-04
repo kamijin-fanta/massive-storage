@@ -1,4 +1,4 @@
-.PHONY: help build test test-unit test-integration test-integration-local test-integration-distributed up-test-stack down-test-stack clean
+.PHONY: help build test test-unit test-integration test-integration-local test-integration-distributed test-integration-ci up-test-stack down-test-stack clean
 
 help: ## Display this help message
 	@echo "Available targets:"
@@ -25,10 +25,10 @@ test-integration: ## Run all integration tests (LocalFS + Distributed)
 	@echo "Running distributed tests..."
 	TIKV_PD_ADDRS=127.0.0.1:2379 \
 	SEAWEEDFS_MASTER_URL=http://localhost:9333 \
-	go test -v -tags integration ./pkg/integration -run TestStorageBackends/distributed || true
+	go test -v -tags integration ./pkg/integration -run TestStorageBackends/distributed
 	TIKV_PD_ADDRS=127.0.0.1:2379 \
 	SEAWEEDFS_MASTER_URL=http://localhost:9333 \
-	go test -v -tags integration ./pkg/integration -run TestMultipartUpload/distributed || true
+	go test -v -tags integration ./pkg/integration -run TestMultipartUpload/distributed
 	@echo "Stopping test infrastructure..."
 	$(MAKE) down-test-stack
 
@@ -39,6 +39,19 @@ test-integration-local: ## Run integration tests with LocalFS backend only
 test-integration-distributed: ## Run integration tests with Distributed backend (requires running TiKV + SeaweedFS)
 	@echo "Note: This requires TiKV and SeaweedFS to be running."
 	@echo "Use 'make up-test-stack' to start them with Docker Compose."
+	TIKV_PD_ADDRS=127.0.0.1:2379 \
+	SEAWEEDFS_MASTER_URL=http://localhost:9333 \
+	go test -v -tags integration ./pkg/integration -run TestStorageBackends/distributed
+	TIKV_PD_ADDRS=127.0.0.1:2379 \
+	SEAWEEDFS_MASTER_URL=http://localhost:9333 \
+	go test -v -tags integration ./pkg/integration -run TestMultipartUpload/distributed
+
+test-integration-ci: ## Run all integration tests for CI (assumes infrastructure is already running)
+	@echo "Running LocalFS integration tests..."
+	go test -v -tags=integration ./pkg/integration -run TestStorageBackends/localfs
+	go test -v -tags=integration ./pkg/integration -run TestMultipartUpload/localfs
+	@echo ""
+	@echo "Running Distributed integration tests (assumes TiKV + SeaweedFS are running)..."
 	TIKV_PD_ADDRS=127.0.0.1:2379 \
 	SEAWEEDFS_MASTER_URL=http://localhost:9333 \
 	go test -v -tags integration ./pkg/integration -run TestStorageBackends/distributed
