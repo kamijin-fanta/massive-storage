@@ -47,7 +47,7 @@ jobs:
           docker compose -f docker-compose.test.yml ps
           echo ""
           echo "==== Docker Compose Logs ===="
-          docker compose -f docker-compose.test.yml logs --tail=100
+          docker compose -f docker-compose.test.yml logs --tail=5000
 
       - name: Stop test infrastructure
         if: always()
