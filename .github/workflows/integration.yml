@@ -40,6 +40,15 @@ jobs:
           TIKV_PD_ADDRS: 127.0.0.1:2379
           SEAWEEDFS_MASTER_URL: http://localhost:9333
 
+      - name: Show Docker Compose logs
+        if: always()
+        run: |
+          echo "==== Docker Compose Service Status ===="
+          docker compose -f docker-compose.test.yml ps
+          echo ""
+          echo "==== Docker Compose Logs ===="
+          docker compose -f docker-compose.test.yml logs --tail=100
+
       - name: Stop test infrastructure
         if: always()
         run: make down-test-stack
