@@ -1,5 +1,15 @@
 # Massive Storage
 
+> **⚠️ Warning / 警告**
+>
+> **English:**
+> - This project is experimental and **NOT intended for production use**.
+> - Breaking changes **WILL occur** between versions without notice.
+>
+> **日本語:**
+> - このプロジェクトは実験的なものであり、**本番環境での使用を想定していません**。
+> - バージョン間で**互換性が壊れる変更が発生します**。
+
 A cloud-scale S3-compatible object storage service with pluggable backend architecture.
 
 ## Features
